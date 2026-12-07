@@ -25,6 +25,7 @@ function getCatalogoComprasQTAS() {
     itemsSugeridos: construirItemsSugeridosComprasQTAS_(productos, costosVigentes, { ss: ss }),
     costosVigentes: costosVigentes,
     comprasRecientes: comprasRecientes,
+    cuadresComprasPendientes: construirCuadresComprasPendientesQTAS_(ss, compras),
     proveedores: proveedores
   };
 }
@@ -52,6 +53,8 @@ function registrarCompraQTAS(payload) {
 
     const compraId = siguienteIdNumerico_(comprasSheet, 'Compra_ID');
     const ahora = new Date();
+    hojaCuadreComprasQTAS_(ss, payload.pendienteCuadre === true);
+    leerCuadreCompraQTAS_(ss, compraId);
     const fechaCompraBase = resolverFechaOperacion_(payload.fechaCompra, ahora);
     const fechaCompra = combinarFechaYHora_(fechaCompraBase, ahora);
     const proveedor = texto_(payload.proveedor);
@@ -102,6 +105,7 @@ function registrarCompraQTAS(payload) {
     );
 
     registrarOrigenesFondosCompraQTAS_(origenesFondosCompra);
+    const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, true, ahora);
 
     const costosActualizados = actualizarCostosDesdeCompraQTAS_({
       compraId: compraId,
@@ -146,6 +150,7 @@ function registrarCompraQTAS(payload) {
     return {
       ok: true,
       compraId: compraId,
+      pendienteCuadre: pendienteCuadre,
       totalCompra: totalCompra,
       lineas: lineasPreparadas.length,
       costosActualizados: costosActualizados,
@@ -1276,7 +1281,9 @@ function cuadrarFondosCompraQTAS(payload) {
     }
 
     validarFilasCuadreFondosCompraQTAS_(datos, nuevasFilas, aportes);
+    leerCuadreCompraQTAS_(ss, compraId);
     sobrescribirObjetosHojaQTAS_(datos.origenesSheet, datos.origenesHeaders, filasDespues);
+    resolverPendienteCuadreCompraQTAS_(ss, compraId);
     limpiarCachesEjecucionQTAS_();
     invalidarCacheDocumentoQTAS_('origenes_fondos_reglas_memoria_v2');
 
@@ -2107,4 +2114,77 @@ function compararFilasCostoHistoricoQTAS_(a, b) {
   if (fechaA !== fechaB) return fechaA.localeCompare(fechaB);
 
   return texto_(a.Costo_ID).localeCompare(texto_(b.Costo_ID));
+}
+
+// Seguimiento operativo independiente: nunca altera las asignaciones de fondos.
+function hojaCuadreComprasQTAS_(ss, create) {
+  const name = QTAS.sheets.comprasCuadre;
+  let sheet = ss.getSheetByName(name);
+  if (!sheet && create) sheet = asegurarHojaModelo_(ss, name, QTAS.schemas[name]);
+  if (sheet && !headersIguales_(getHeaders_(sheet), QTAS.schemas[name])) {
+    throw new Error('La hoja Compras_Cuadre no tiene encabezados validos.');
+  }
+  return sheet;
+}
+
+function leerCuadreCompraQTAS_(ss, id) {
+  const sheet = hojaCuadreComprasQTAS_(ss, false);
+  if (!sheet) return null;
+  const rows = leerObjetosPorIdNumericoQTAS_(sheet, 'Compra_ID', id);
+  if (rows.length > 1) throw new Error('Seguimiento de compra duplicado.');
+  return rows[0] || null;
+}
+
+function guardarPendienteCuadreCompraQTAS_(ss, id, solicitado, nueva, ahora) {
+  const sheet = hojaCuadreComprasQTAS_(ss, solicitado === true);
+  if (!sheet) return false;
+  const rows = leerObjetosPorIdNumericoQTAS_(sheet, 'Compra_ID', id);
+  if (rows.length > 1) throw new Error('Seguimiento de compra duplicado.');
+  const existente = rows[0];
+  const pendiente = existente && existente.Estado_Cuadre === QTAS.status.cuadre.pendiente;
+  // Desmarcar no certifica un cuadre; solo la operacion de fondos lo resuelve.
+  if (!nueva && (pendiente || solicitado !== true)) return Boolean(pendiente);
+  if (!existente && solicitado !== true) return false;
+  const row = {
+    Compra_ID: id,
+    Estado_Cuadre: solicitado === true ? QTAS.status.cuadre.pendiente : '',
+    Fecha_Pendiente_Cuadre: solicitado === true ? (ahora || new Date()) : '',
+    Fecha_Resuelto_Cuadre: ''
+  };
+  const headers = getHeaders_(sheet);
+  if (existente) actualizarFilaObjeto_(sheet, existente.__rowNumber, headers, row);
+  else escribirFilas_(sheet, [filaDesdeHeaders_(headers, row)]);
+  return solicitado === true;
+}
+
+function resolverPendienteCuadreCompraQTAS_(ss, id) {
+  const sheet = hojaCuadreComprasQTAS_(ss, false);
+  if (!sheet) return;
+  const row = leerCuadreCompraQTAS_(ss, id);
+  if (!row || row.Estado_Cuadre !== QTAS.status.cuadre.pendiente) return;
+  actualizarFilaObjeto_(sheet, row.__rowNumber, getHeaders_(sheet), Object.assign({}, row, {
+    Estado_Cuadre: QTAS.status.cuadre.resuelto, Fecha_Resuelto_Cuadre: new Date()
+  }));
+}
+
+function construirCuadresComprasPendientesQTAS_(ss, compras) {
+  const sheet = hojaCuadreComprasQTAS_(ss, false);
+  if (!sheet) return [];
+  const pendientes = new Map(leerObjetos_(sheet)
+    .filter(row => row.Estado_Cuadre === QTAS.status.cuadre.pendiente)
+    .map(row => [numero_(row.Compra_ID), row]));
+  if (!pendientes.size) return [];
+  return (compras || leerObjetos_(ss.getSheetByName(QTAS.sheets.compras)))
+    .filter(row => pendientes.has(numero_(row.Compra_ID)) && !esRegistroAnulado_(row.Estado_Registro))
+    .map(row => ({
+      compraId: numero_(row.Compra_ID), proveedor: texto_(row.Proveedor),
+      fechaCompra: fechaInput_(row.Fecha_Compra), itemsResumen: texto_(row.Items_Resumen),
+      medioPago: texto_(row.Medio_Pago), totalCompra: numero_(row.Total_Compra),
+      fechaPendienteCuadre: fechaInput_(pendientes.get(numero_(row.Compra_ID)).Fecha_Pendiente_Cuadre)
+    })).sort((a,b) => a.fechaPendienteCuadre.localeCompare(b.fechaPendienteCuadre));
+}
+
+function getCuadresComprasPendientesQTAS() {
+  const ss = validarModeloSoloLecturaQTAS_({ sheetNames: [QTAS.sheets.compras], validarConfig: false });
+  return construirCuadresComprasPendientesQTAS_(ss);
 }
