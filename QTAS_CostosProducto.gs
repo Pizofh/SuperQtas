@@ -1084,6 +1084,7 @@ function upsertObjetosLotePorIdQTAS_(sheet, headers, objects, idHeader) {
   });
 
   const nuevos = [];
+  const cambios = [];
   const procesados = {};
   let inserted = 0;
   let updated = 0;
@@ -1095,7 +1096,9 @@ function upsertObjetosLotePorIdQTAS_(sheet, headers, objects, idHeader) {
 
     const existente = existentesPorId[id];
     if (existente) {
-      actualizarFilaObjeto_(sheet, existente.__rowNumber, headers, Object.assign({}, existente, obj));
+      const anterior = filaDesdeHeaders_(headers, existente);
+      const siguiente = filaDesdeHeaders_(headers, Object.assign({}, existente, obj));
+      if (JSON.stringify(anterior) !== JSON.stringify(siguiente)) cambios.push({ row: existente.__rowNumber, values: siguiente });
       updated++;
       return;
     }
@@ -1103,6 +1106,20 @@ function upsertObjetosLotePorIdQTAS_(sheet, headers, objects, idHeader) {
     nuevos.push(filaDesdeHeaders_(headers, obj));
     inserted++;
   });
+
+  // Escribir bloques contiguos; no tocar las filas de otros identificadores.
+  cambios.sort((a, b) => a.row - b.row);
+  let start = 0;
+  let block = [];
+  cambios.forEach(change => {
+    if (block.length && start + block.length !== change.row) {
+      escribirFilasDesdeFilaQTAS_(sheet, start, block);
+      block = [];
+    }
+    if (!block.length) start = change.row;
+    block.push(change.values);
+  });
+  if (block.length) escribirFilasDesdeFilaQTAS_(sheet, start, block);
 
   if (nuevos.length) {
     escribirFilas_(sheet, nuevos);
