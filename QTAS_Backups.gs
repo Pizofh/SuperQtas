@@ -9,8 +9,14 @@ function crearBackupManualQTAS(payload) {
 // La ruta principal de produccion conserva su carpeta/retencion existente.
 // Nunca se omite ni se simula un respaldo para permitir escribir.
 function crearBackupEdicionQTAS_() {
+  return withScriptLock_('crear backup de edicion', crearBackupEdicionConLockQTAS_);
+}
+
+// Invocar solo desde una seccion que ya posee el ScriptLock.
+function crearBackupEdicionConLockQTAS_() {
+  SpreadsheetApp.flush();
   try {
-    return crearBackupManualQTAS();
+    return crearBackupSpreadsheetConLockQTAS_({ daily: false });
   } catch (error) {
     const message = String(error && error.message || error);
     if (!/permission denied while enabling apis:\s*drive|access denied:\s*driveapp/i.test(message)) {
@@ -114,7 +120,10 @@ function obtenerSpreadsheetBackupsQTAS_() {
 }
 
 function crearBackupSpreadsheetQTAS_(options) {
-  return withScriptLock_('crear backup', () => {
+  return withScriptLock_('crear backup', () => crearBackupSpreadsheetConLockQTAS_(options));
+}
+
+function crearBackupSpreadsheetConLockQTAS_(options) {
     const props = PropertiesService.getScriptProperties();
     try {
       const daily = Boolean(options && options.daily);
@@ -166,7 +175,6 @@ function crearBackupSpreadsheetQTAS_(options) {
       props.setProperty('QTAS_BACKUP_LAST_ERROR', String(error.message || error));
       throw error;
     }
-  });
 }
 
 function manifestSpreadsheetBackupQTAS_(ss) {
