@@ -121,10 +121,10 @@ function registrarCompraQTAS(payload) {
       const resultado = procesarPostCompraDetalleQTAS_(ss, [compraId], ahora);
       inventario = resultado.inventario;
       costoProductoCalculado = resultado.costoProductoCalculado;
-      postProceso = {
-        queued: false,
-        processed: true
-      };
+      postProceso = inventario.ok && costoProductoCalculado.ok ? {
+        queued: false, processed: true
+      } : encolarPostProcesoCompraQTAS_({ spreadsheetId: ss.getId(), compraId: compraId,
+        programar: payload.programarPostCompra !== false });
     } else {
       postProceso = encolarPostProcesoCompraQTAS_({
         spreadsheetId: ss.getId(),
@@ -192,15 +192,19 @@ function encolarPostProcesoCompraQTAS_(payload) {
   }
 
   const pendientes = leerColaPostCompraQTAS_();
-  const existe = pendientes.some(item =>
+  const existe = pendientes.find(item =>
     texto_(item.spreadsheetId) === spreadsheetId && numero_(item.compraId) === compraId
   );
   if (!existe) {
     pendientes.push({
       spreadsheetId: spreadsheetId,
       compraId: compraId,
+      forzarCostos: settings.forzarCostos === true,
       queuedAt: new Date().toISOString()
     });
+    guardarColaPostCompraQTAS_(pendientes);
+  } else if (settings.forzarCostos === true && existe.forzarCostos !== true) {
+    existe.forzarCostos = true;
     guardarColaPostCompraQTAS_(pendientes);
   }
 
@@ -260,95 +264,50 @@ function conciliarMovimientosComprasQTAS(payload) {
 function procesarColaPostCompraQTAS() {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(250)) {
-    return {
-      ok: true,
-      deferred: true,
-      reason: 'Hay otra operacion registrando datos.'
-    };
+    return { ok: true, deferred: true, reason: 'Hay otra operacion registrando datos.' };
   }
-
-  let lote = [];
   try {
+    // Igual que postventa: serializar escrituras al ledger y al snapshot.
+    // Mantener los trabajos en cola hasta confirmar que se completaron.
     const properties = PropertiesService.getScriptProperties();
     const procesandoDesde = texto_(properties.getProperty(QTAS_POST_COMPRA_PROCESSING_KEY));
-    const procesandoDesdeMs = procesandoDesde ? new Date(procesandoDesde).getTime() : 0;
-    const procesoVigente = procesandoDesdeMs &&
-      new Date().getTime() - procesandoDesdeMs < QTAS_POST_COMPRA_PROCESSING_MAX_MS;
-    if (procesoVigente) {
-      return {
-        ok: true,
-        deferred: true,
-        reason: 'Ya hay un postproceso de compra en curso.'
-      };
+    if (procesandoDesde && Date.now() - new Date(procesandoDesde).getTime() < QTAS_POST_COMPRA_PROCESSING_MAX_MS) {
+      return { ok: true, deferred: true, reason: 'Hay un postproceso previo en curso.' };
     }
     if (procesandoDesde) properties.deleteProperty(QTAS_POST_COMPRA_PROCESSING_KEY);
     const pendientes = leerColaPostCompraQTAS_();
     if (!pendientes.length) return { ok: true, processed: 0, pending: 0 };
-
-    lote = pendientes.slice(0, QTAS_POST_COMPRA_MAX_COMPRAS_POR_EJECUCION);
+    const lote = pendientes.slice(0, QTAS_POST_COMPRA_MAX_COMPRAS_POR_EJECUCION);
     const restantes = pendientes.slice(QTAS_POST_COMPRA_MAX_COMPRAS_POR_EJECUCION);
-    properties.setProperty(QTAS_POST_COMPRA_PROCESSING_KEY, new Date().toISOString());
-    guardarColaPostCompraQTAS_(restantes);
-  } finally {
-    lock.releaseLock();
-  }
-
-  try {
     const porLibro = lote.reduce((index, item) => {
       const spreadsheetId = texto_(item.spreadsheetId);
-      if (!spreadsheetId) return index;
       if (!index[spreadsheetId]) index[spreadsheetId] = [];
       index[spreadsheetId].push(item);
       return index;
     }, {});
     const resultados = [];
     const reintentos = [];
-
     Object.keys(porLibro).forEach(spreadsheetId => {
       const compras = porLibro[spreadsheetId];
       const ss = SpreadsheetApp.openById(spreadsheetId);
       const compraIds = compras.map(item => numero_(item.compraId));
-      const resultado = procesarPostCompraDetalleQTAS_(ss, compraIds, new Date());
+      const resultado = procesarPostCompraDetalleQTAS_(ss, compraIds, new Date(), {
+        forzarCostos: compras.some(item => item.forzarCostos === true)
+      });
       const completado = resultado.inventario.ok && resultado.costoProductoCalculado.ok;
       if (!completado) compras.forEach(item => reintentos.push(item));
-      resultados.push({
-        spreadsheetId: spreadsheetId,
-        compras: compraIds,
-        completed: completado,
-        inventario: resultado.inventario,
-        costoProductoCalculado: resultado.costoProductoCalculado
-      });
+      resultados.push({ spreadsheetId, compras: compraIds, completed: completado,
+        inventario: resultado.inventario, costoProductoCalculado: resultado.costoProductoCalculado });
     });
-
-    const pendientesSiguientes = finalizarPostProcesoCompraQTAS_(reintentos);
-    return {
-      ok: true,
-      processed: lote.length,
-      pending: pendientesSiguientes.length,
-      results: resultados
-    };
+    SpreadsheetApp.flush();
+    const pendientesSiguientes = reintentos.concat(restantes);
+    guardarColaPostCompraQTAS_(pendientesSiguientes);
+    if (pendientesSiguientes.length) programarColaPostCompraQTAS_();
+    return { ok: true, processed: lote.length, pending: pendientesSiguientes.length, results: resultados };
   } catch (error) {
-    Logger.log(`No se pudo procesar la cola postcompra: ${error.message}`);
-    const pendientesSiguientes = finalizarPostProcesoCompraQTAS_(lote);
-    return {
-      ok: false,
-      retryScheduled: true,
-      reason: error.message,
-      pending: pendientesSiguientes.length
-    };
-  }
-}
-
-function finalizarPostProcesoCompraQTAS_(reintentos) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(5000);
-  try {
-    const pendientesActuales = leerColaPostCompraQTAS_();
-    const pendientes = unirColaPostCompraQTAS_(reintentos, pendientesActuales);
-    guardarColaPostCompraQTAS_(pendientes);
-    PropertiesService.getScriptProperties().deleteProperty(QTAS_POST_COMPRA_PROCESSING_KEY);
-    if (pendientes.length) programarColaPostCompraQTAS_();
-    return pendientes;
+    Logger.log('No se pudo procesar la cola postcompra: ' + error.message);
+    programarColaPostCompraQTAS_();
+    return { ok: false, retryScheduled: true, reason: error.message };
   } finally {
     lock.releaseLock();
   }
@@ -364,7 +323,7 @@ function unirColaPostCompraQTAS_(primero, segundo) {
   });
 }
 
-function procesarPostCompraDetalleQTAS_(ss, compraIds, ahora) {
+function procesarPostCompraDetalleQTAS_(ss, compraIds, ahora, options) {
   const ids = (compraIds || []).reduce((index, value) => {
     const compraId = numero_(value);
     if (compraId > 0) index[compraId] = true;
@@ -389,7 +348,7 @@ function procesarPostCompraDetalleQTAS_(ss, compraIds, ahora) {
     inventario = { ok: false, skipped: true, reason: error.message, movimientos: 0 };
   }
 
-  if (!tieneCostosActualizables) {
+  if (!tieneCostosActualizables && !(options && options.forzarCostos)) {
     // Un gasto sin impacto de costos no debe reconstruir el catalogo completo.
     costoProductoCalculado = {
       ok: true,
