@@ -542,13 +542,16 @@ function encolarPostProcesoVentaQTAS_(payload) {
   };
 }
 
-function procesarColaPostVentaQTAS() {
+function procesarColaPostVentaQTAS(event) {
+  // Un trigger de una sola ejecucion no puede contar como el siguiente.
+  retirarTriggerPostProcesoConsumidoQTAS_(event, QTAS_POST_VENTA_TRIGGER);
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(250)) {
+    const reintento = event && event.triggerUid ? programarColaPostVentaQTAS_() : null;
     return {
       ok: true,
       deferred: true,
-      reason: 'Hay otra operacion registrando datos.'
+      reason: 'Hay otra operacion registrando datos.', retryScheduled: Boolean(reintento && reintento.scheduled)
     };
   }
 
@@ -701,7 +704,7 @@ function programarColaPostVentaQTAS_() {
 
     ScriptApp.newTrigger(QTAS_POST_VENTA_TRIGGER)
       .timeBased()
-      .after(15 * 1000)
+      .after(60 * 1000)
       .create();
     return {
       scheduled: true,
