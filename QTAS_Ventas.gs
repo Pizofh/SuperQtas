@@ -35,7 +35,6 @@ function registrarVentaQTAS(payload) {
       let distribucionSheet;
       let ventasNextRow;
       let detalleNextRow;
-      let pagosNextRow;
       let distribucionNextRow;
       let ventaHeaders;
       let detalleHeaders;
@@ -68,8 +67,7 @@ function registrarVentaQTAS(payload) {
 
         if (tienePagosIniciales) {
           pagosSheet = sheets[QTAS.sheets.pagos];
-          pagosNextRow = pagosSheet.getLastRow() + 1;
-          pagoHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.pagos] : getHeaders_(pagosSheet);
+            pagoHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.pagos] : getHeaders_(pagosSheet);
         }
       });
 
@@ -359,7 +357,9 @@ function registrarPagoPendienteQTAS(payload) {
         throw new Error('No se encontro la venta pendiente.');
       }
 
-      const ventaActual = normalizarVentaResumenQTAS_(venta);
+      const pagosAnteriores = medirBloqueRendimientoQTAS_(performance, 'leerPagosPorVenta', () =>
+        leerObjetosPorIdNumericoQTAS_(pagosSheet, 'Venta_ID', ventaId));
+      const ventaActual = validarSaldoContraPagosQTAS_(venta, pagosAnteriores);
 
       if (esRegistroAnulado_(ventaActual.Estado_Registro) || numero_(ventaActual.Saldo) <= 0) {
         throw new Error('La venta seleccionada ya no tiene saldo pendiente.');
@@ -389,8 +389,6 @@ function registrarPagoPendienteQTAS(payload) {
         )
       );
 
-      const pagosAnteriores = medirBloqueRendimientoQTAS_(performance, 'leerPagosPorVenta', () =>
-        leerObjetosPorIdNumericoQTAS_(pagosSheet, 'Venta_ID', ventaId));
       const pagoId = medirBloqueRendimientoQTAS_(performance, 'calcularPagoId', () =>
         siguientePagoIdVentaQTAS_(pagosAnteriores, ventaId)
       );
@@ -409,8 +407,6 @@ function registrarPagoPendienteQTAS(payload) {
         Mush_Pct_Pago: snapshotDistribucionPago.mush,
         Estado_Registro: QTAS.status.registro.activo
       };
-      const pagoRow = filaDesdeHeaders_(pagoHeaders, pagoObj);
-
       const totalPagadoActualizado = redondear_(numero_(ventaActual.Total_Pagado) + monto);
       const saldoActualizado = redondear_(Math.max(numero_(ventaActual.Total_Venta) - totalPagadoActualizado, 0));
       const ventaActualizada = Object.assign({}, ventaActual, {
@@ -1696,6 +1692,25 @@ function siguientePagoIdVentaQTAS_(pagos, ventaId) {
 
 function siguientePagoIdVentaSimpleQTAS_(ventaId, correlativo) {
   return `P-${String(ventaId).padStart(6, '0')}-${String(correlativo).padStart(2, '0')}`;
+}
+
+// Si una escritura previa quedo incompleta, bloquear nuevos cobros en vez
+// de confiar en una cabecera desactualizada o sumar el pago dos veces.
+function validarSaldoContraPagosQTAS_(venta, pagos) {
+  const ids = new Set();
+  let total = 0;
+  (pagos || []).forEach(row => {
+    const id = texto_(row.Pago_ID);
+    if (!id || ids.has(id)) throw new Error('Pagos con identificadores faltantes o duplicados. Reconciliar la venta.');
+    ids.add(id);
+    if (!esRegistroAnulado_(row.Estado_Registro)) total += numero_(row.Monto_Pago);
+  });
+  const resumen = normalizarVentaResumenQTAS_(venta);
+  if (Math.abs(redondear_(total) - resumen.Total_Pagado) > 0.009 ||
+      Math.abs(numero_(venta.Saldo) - resumen.Saldo) > 0.009) {
+    throw new Error('El saldo no coincide con los pagos registrados. Reconciliar la venta antes de registrar otro pago.');
+  }
+  return resumen;
 }
 
 function normalizarVentaResumenQTAS_(venta) {
