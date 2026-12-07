@@ -2987,13 +2987,13 @@
           const total = tipo === 'venta'
             ? p.lineas.reduce((sum, row) => sum + row.cantidad * row.precioVendidoUnitario - row.descuentoLinea, 0)
             : p.lineas.reduce((sum, row) => sum + row.costoTotalLinea, 0);
-          const estado = item.estado === 'guardando' ? 'Guardando...' : item.estado === 'pendiente' ? 'En cola local' : 'Revisar: sin confirmacion';
+          const estado = item.estado === 'guardando' ? 'Guardando...' : item.estado === 'pendiente' ? 'Pendiente' : 'Sin confirmar';
           return '<div style="margin-bottom:8px"><b>' + escapeHtml(nombre) + ' · ' + escapeHtml(moneda_(total)) +
             '</b> · ' + estado + (item.estado === 'revisar'
               ? '<div class="helper">' + escapeHtml(item.error) + '</div><button class="btn secondary" type="button" onclick="recuperarAltaQTAS_(' + item.id + ')">Recuperar formulario</button> <button class="btn secondary" type="button" onclick="descartarAltaQTAS_(' + item.id + ')">Descartar</button>'
               : '') + '</div>';
-        }).join('') + (propios.length ? '<div class="helper">Puedes seguir registrando. No cierres la pagina hasta confirmar las operaciones.' +
-          (almacenamientoColaDisponible_ ? '' : ' El navegador no permite recuperar esta cola al recargar.') + '</div>' : '');
+        }).join('') + (propios.length && !almacenamientoColaDisponible_
+          ? '<div class="helper">No se pueden recuperar registros al recargar.</div>' : '');
       });
     }
 
@@ -3233,7 +3233,7 @@
         payload.procesarPostVentaSincrono = false;
         if (!colaAltasQTAS_.agregar('venta', payload)) { alert('Hay 20 registros pendientes de confirmar o revisar.'); return; }
         limpiarFormulario();
-        document.getElementById('estado').innerText = 'Venta enviada a la cola; esperando confirmacion.';
+        document.getElementById('estado').innerText = 'Registrando venta...';
         return;
       }
       if (guardarButton) guardarButton.disabled = true;
@@ -4311,7 +4311,7 @@
         payload.procesarPostCompraSincrono = false;
         if (!colaAltasQTAS_.agregar('compra', payload)) { alert('Hay 20 registros pendientes de confirmar o revisar.'); return; }
         limpiarFormularioCompra();
-        document.getElementById('estadoCompra').innerText = 'Compra enviada a la cola; esperando confirmacion.';
+        document.getElementById('estadoCompra').innerText = 'Registrando compra...';
         return;
       }
       if (guardarButton) guardarButton.disabled = true;
