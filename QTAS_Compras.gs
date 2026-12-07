@@ -1739,7 +1739,7 @@ function upsertCostoReferenciaHistoricoQTAS_(context) {
   }
 
   const nueva = {
-    Costo_ID: siguienteIdConPrefijo_(sheet, 'Costo_ID', 'COST-', 4),
+    Costo_ID: siguienteIdCostoReferenciaDesdeFilasQTAS_(rows),
     Compra_ID: numero_(context.compraId),
     Item: texto_(context.linea.Item),
     Tipo_Item: texto_(context.linea.Tipo_Item),
@@ -1854,7 +1854,10 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
   const costosSheet = ss.getSheetByName(QTAS.sheets.costosReferencia);
   const detalleSheet = ss.getSheetByName(QTAS.sheets.compraDetalle);
   const headers = getHeaders_(costosSheet);
-  const rowsActuales = leerObjetos_(costosSheet);
+  const selectivo = Array.isArray(settings.claves);
+  const claves = new Set(settings.claves || []);
+  if (selectivo && !claves.size) return { ok: true, eventosFuente: 0, rows: 0 };
+  const rowsActuales = leerObjetosConMeta_(costosSheet);
   const detalleCompra = leerObjetos_(detalleSheet)
     .filter(row =>
       numero_(row.Compra_ID) > 0 &&
@@ -1874,7 +1877,7 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
     const key = claveCostoHistoricoQTAS_(tipoItem, item, unidad);
     const fuenteTipo = texto_(row.Fuente_Tipo) || (numero_(row.Compra_ID) > 0 ? 'Compra' : 'Manual');
     const fechaDesde = row.Fecha_Desde ? resolverFechaOperacion_(row.Fecha_Desde, new Date()) : null;
-    if (!key || !fechaDesde || !estaActivo_(row.Activo)) return;
+    if (!key || !fechaDesde || !estaActivo_(row.Activo) || (selectivo && !claves.has(key))) return;
 
     const identity = construirIdentidadEventoCostoHistoricoQTAS_({
       key: key,
@@ -1912,7 +1915,7 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
     const item = texto_(row.Item);
     const unidad = normalizarUnidadCanonicaQTAS_(row.Unidad);
     const key = claveCostoHistoricoQTAS_(tipoItem, item, unidad);
-    if (!key) return;
+    if (!key || (selectivo && !claves.has(key))) return;
 
     eventos.push({
       key: key,
@@ -1942,7 +1945,8 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
     eventosPorClave[evento.key].push(evento);
   });
 
-  let nextCostoId = siguienteIdConPrefijo_(costosSheet, 'Costo_ID', 'COST-', 4);
+  // El historico no esta necesariamente ordenado por ID.
+  let nextCostoId = siguienteIdCostoReferenciaDesdeFilasQTAS_(rowsActuales);
   const reconstruidas = [];
 
   Object.keys(eventosPorClave)
@@ -1994,11 +1998,12 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
       });
     });
 
-  sobrescribirObjetosHojaQTAS_(
-    costosSheet,
-    headers,
-    reconstruidas.sort(compararFilasCostoHistoricoQTAS_)
-  );
+  reconstruidas.sort(compararFilasCostoHistoricoQTAS_);
+  if (selectivo) {
+    aplicarReconstruccionCostosSelectivaQTAS_(costosSheet, headers, rowsActuales, reconstruidas, claves);
+  } else {
+    sobrescribirObjetosHojaQTAS_(costosSheet, headers, reconstruidas);
+  }
   limpiarCachesEjecucionQTAS_();
 
   return {
@@ -2006,6 +2011,61 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
     eventosFuente: eventos.length,
     rows: reconstruidas.length
   };
+}
+
+// Calcular el siguiente ID a partir del maximo real, incluso tras ordenar el historico.
+function siguienteIdCostoReferenciaDesdeFilasQTAS_(rows) {
+  const max = (rows || []).reduce((value, row) => {
+    const match = /^COST-(\d+)$/.exec(texto_(row.Costo_ID));
+    return match ? Math.max(value, Number(match[1])) : value;
+  }, 0);
+  return 'COST-' + String(max + 1).padStart(4, '0');
+}
+
+// Solo se modifica el historico de las claves afectadas. Se preservan filas
+// inactivas y filas de otros items. Usar el borrado validado existente.
+function aplicarReconstruccionCostosSelectivaQTAS_(sheet, headers, actuales, nuevas, claves) {
+  const ids = new Map();
+  actuales.forEach(row => {
+    const id = texto_(row.Costo_ID);
+    if (!id || ids.has(id)) throw new Error('Costos_Referencia tiene IDs faltantes o duplicados. Reconciliar antes de editar.');
+    ids.set(id, row);
+  });
+  const afectadas = actuales.filter(row => estaActivo_(row.Activo) &&
+    claves.has(claveCostoHistoricoQTAS_(row.Tipo_Item, row.Item, row.Unidad)));
+  const afectadasIds = new Set(afectadas.map(row => texto_(row.Costo_ID)));
+  const nuevasIds = new Set();
+  const cambios = [];
+  const inserts = [];
+  nuevas.forEach(row => {
+    const id = texto_(row.Costo_ID);
+    if (!id || nuevasIds.has(id)) throw new Error('La reconstruccion generaria IDs duplicados.');
+    nuevasIds.add(id);
+    const existente = ids.get(id);
+    if (!existente) { inserts.push(filaDesdeHeaders_(headers, row)); return; }
+    if (!afectadasIds.has(id)) throw new Error('La reconstruccion intentaria modificar un costo ajeno.');
+    const before = filaDesdeHeaders_(headers, existente);
+    const after = filaDesdeHeaders_(headers, row);
+    if (JSON.stringify(before) !== JSON.stringify(after)) cambios.push({ row: existente.__rowNumber, before, after });
+  });
+  const eliminar = afectadas.filter(row => !nuevasIds.has(texto_(row.Costo_ID)));
+  const plan = planificarEliminacionFilasQTAS_(sheet, headers, eliminar);
+  cambios.forEach(change => {
+    const range = sheet.getRange(change.row, 1, 1, headers.length);
+    if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(change.before) ||
+        range.getFormulas()[0].some(Boolean)) {
+      throw new Error('Costo modificado durante la reconstruccion o contiene formulas.');
+    }
+  });
+  eliminar.forEach(row => {
+    if (sheet.getRange(row.__rowNumber, 1, 1, headers.length).getFormulas()[0].some(Boolean)) {
+      throw new Error('Un costo obsoleto contiene formulas. Revisar antes de eliminar.');
+    }
+  });
+  cambios.sort((a,b) => a.row - b.row);
+  cambios.forEach(change => escribirFilasDesdeFilaQTAS_(sheet, change.row, [change.after]));
+  if (inserts.length) escribirFilas_(sheet, inserts);
+  if (plan.count) ejecutarEliminacionFilasQTAS_(plan);
 }
 
 function normalizarListaIdsObjetivoQTAS_(value) {
