@@ -77,9 +77,6 @@ function editarCompraCompletaQTAS_(payload) {
   const version = texto_(payload && payload.version);
   if (!version || compraId <= 0) throw new Error('Abre primero la compra desde Editar.');
   validarCompraQTAS_(payload);
-  // Copia nativa verificada antes del primer cambio. Si falla, no se modifica nada.
-  const backup = crearBackupEdicionQTAS_();
-  if (!backup || !backup.ok || !backup.backupFileId) throw new Error('No se pudo verificar el respaldo de la edicion.');
   return withScriptLock_('editar compra reciente', () => {
     const ss = validarModeloSoloLecturaQTAS_({
       sheetNames: [QTAS.sheets.compras, QTAS.sheets.compraDetalle, QTAS.sheets.compraOrigenesFondos,
@@ -137,7 +134,6 @@ function editarCompraCompletaQTAS_(payload) {
       Total_Compra: totalCompra, Medio_Pago: medioPago,
       Comentario_Compra: texto_(payload.comentarioCompra)
     });
-    if (payload.pendienteCuadre === true || fondos.ajuste) hojaCuadreComprasQTAS_(ss, true);
     const planes = [
       planEdicionPorIdQTAS_(comprasSheet, [original], [actualizada], 'Compra_ID'),
       planEdicionPorIdQTAS_(detalleSheet, anteriores, nuevas, 'Compra_Detalle_ID'),
@@ -151,6 +147,9 @@ function editarCompraCompletaQTAS_(payload) {
       });
     const costosAfectados = clavesCostoCompraAfectadasQTAS_(anteriores.concat(nuevas,
       leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.costosReferencia), 'Compra_ID', compraId)));
+    const backup = crearBackupEdicionConLockQTAS_();
+    if (!backup || !backup.ok || !backup.backupFileId) throw new Error('No se pudo verificar el respaldo de la edicion.');
+    if (payload.pendienteCuadre === true || fondos.ajuste) hojaCuadreComprasQTAS_(ss, true);
     // Registrar el ajuste antes de modificar importes. Si falla la edicion,
     // queda un pendiente revisable, nunca una diferencia sin seguimiento.
     if (fondos.ajuste) guardarPendienteCuadreCompraQTAS_(ss, compraId, true, false, ahora, true);
@@ -235,8 +234,6 @@ function editarVentaCompletaQTAS_(payload) {
   const version = texto_(payload && payload.version);
   if (!version || ventaId <= 0) throw new Error('Abre primero la venta desde Editar.');
   validarVenta_(payload);
-  const backup = crearBackupEdicionQTAS_();
-  if (!backup || !backup.ok || !backup.backupFileId) throw new Error('No se pudo verificar el respaldo de la edicion.');
   return withScriptLock_('editar venta reciente', () => {
     const ss = validarModeloSoloLecturaQTAS_({
       sheetNames: [QTAS.sheets.ventas, QTAS.sheets.detalle, QTAS.sheets.pagos,
@@ -274,6 +271,9 @@ function editarVentaCompletaQTAS_(payload) {
     const ahora = new Date();
     const fechaBase = resolverFechaOperacion_(payload.fechaVenta, ahora);
     const fechaVenta = combinarFechaYHora_(fechaBase, original.Fecha_Venta || ahora);
+    // resolverCliente puede insertar un cliente; el respaldo debe precederlo.
+    const backup = crearBackupEdicionConLockQTAS_();
+    if (!backup || !backup.ok || !backup.backupFileId) throw new Error('No se pudo verificar el respaldo de la edicion.');
     const cliente = resolverClienteQTAS_(
       Object.assign({}, payload.cliente || {}, {
         confirmadoCatalogo: Boolean(payload.cliente && payload.cliente.clienteId)
