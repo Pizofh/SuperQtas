@@ -44,11 +44,10 @@ function obtenerCompraParaEdicionQTAS(payload) {
   const compra = leerObjetos_(ss.getSheetByName(QTAS.sheets.compras))
     .find(row => numero_(row.Compra_ID) === compraId && !esRegistroAnulado_(row.Estado_Registro));
   if (!compra) throw new Error('Compra inexistente o anulada.');
-  const detalle = leerObjetos_(ss.getSheetByName(QTAS.sheets.compraDetalle))
-    .filter(row => numero_(row.Compra_ID) === compraId && !esRegistroAnulado_(row.Estado_Registro))
+  const detalle = leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.compraDetalle), 'Compra_ID', compraId)
+    .filter(row => !esRegistroAnulado_(row.Estado_Registro))
     .sort((a, b) => texto_(a.Compra_Detalle_ID).localeCompare(texto_(b.Compra_Detalle_ID)));
-  const origenes = leerObjetos_(ss.getSheetByName(QTAS.sheets.compraOrigenesFondos))
-    .filter(row => numero_(row.Compra_ID) === compraId);
+  const origenes = leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.compraOrigenesFondos), 'Compra_ID', compraId);
   const origen = origenes[0];
   return {
     ok: true, compraId: compraId,
@@ -109,10 +108,10 @@ function editarCompraCompletaQTAS_(payload) {
     const origenSheet = ss.getSheetByName(QTAS.sheets.compraOrigenesFondos);
     const original = leerObjetosConMeta_(comprasSheet)
       .find(row => numero_(row.Compra_ID) === compraId && !esRegistroAnulado_(row.Estado_Registro));
-    const anteriores = leerObjetosConMeta_(detalleSheet)
-      .filter(row => numero_(row.Compra_ID) === compraId && !esRegistroAnulado_(row.Estado_Registro))
+    const anteriores = leerObjetosPorIdNumericoQTAS_(detalleSheet, 'Compra_ID', compraId)
+      .filter(row => !esRegistroAnulado_(row.Estado_Registro))
       .sort((a, b) => texto_(a.Compra_Detalle_ID).localeCompare(texto_(b.Compra_Detalle_ID)));
-    const prevOrigen = leerObjetosConMeta_(origenSheet).filter(row => numero_(row.Compra_ID) === compraId);
+    const prevOrigen = leerObjetosPorIdNumericoQTAS_(origenSheet, 'Compra_ID', compraId);
     if (!original || versionOperacionEdicionQTAS_(original, anteriores, prevOrigen) !== version) {
       throw new Error('La compra cambio desde que abriste el editor. Recarga antes de continuar.');
     }
@@ -176,11 +175,11 @@ function obtenerVentaParaEdicionQTAS(payload) {
   const venta = leerObjetos_(ss.getSheetByName(QTAS.sheets.ventas))
     .find(row => numero_(row.Venta_ID) === ventaId && !esRegistroAnulado_(row.Estado_Registro));
   if (!venta) throw new Error('Venta inexistente o anulada.');
-  const detalle = leerObjetos_(ss.getSheetByName(QTAS.sheets.detalle))
-    .filter(row => numero_(row.Venta_ID) === ventaId && !esRegistroAnulado_(row.Estado_Registro))
+  const detalle = leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.detalle), 'Venta_ID', ventaId)
+    .filter(row => !esRegistroAnulado_(row.Estado_Registro))
     .sort((a, b) => texto_(a.Detalle_ID).localeCompare(texto_(b.Detalle_ID)));
-  const pagos = leerObjetos_(ss.getSheetByName(QTAS.sheets.pagos))
-    .filter(row => numero_(row.Venta_ID) === ventaId && !esRegistroAnulado_(row.Estado_Registro))
+  const pagos = leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.pagos), 'Venta_ID', ventaId)
+    .filter(row => !esRegistroAnulado_(row.Estado_Registro))
     .sort((a, b) => texto_(a.Pago_ID).localeCompare(texto_(b.Pago_ID)));
   return {
     ok: true, ventaId: ventaId, version: versionOperacionEdicionQTAS_(venta, detalle, pagos),
@@ -244,11 +243,11 @@ function editarVentaCompletaQTAS_(payload) {
     const pagosSheet = ss.getSheetByName(QTAS.sheets.pagos);
     const original = leerObjetosConMeta_(ventasSheet)
       .find(row => numero_(row.Venta_ID) === ventaId && !esRegistroAnulado_(row.Estado_Registro));
-    const anteriores = leerObjetosConMeta_(detalleSheet)
-      .filter(row => numero_(row.Venta_ID) === ventaId && !esRegistroAnulado_(row.Estado_Registro))
+    const anteriores = leerObjetosPorIdNumericoQTAS_(detalleSheet, 'Venta_ID', ventaId)
+      .filter(row => !esRegistroAnulado_(row.Estado_Registro))
       .sort((a, b) => texto_(a.Detalle_ID).localeCompare(texto_(b.Detalle_ID)));
-    const pagosAnteriores = leerObjetosConMeta_(pagosSheet)
-      .filter(row => numero_(row.Venta_ID) === ventaId && !esRegistroAnulado_(row.Estado_Registro))
+    const pagosAnteriores = leerObjetosPorIdNumericoQTAS_(pagosSheet, 'Venta_ID', ventaId)
+      .filter(row => !esRegistroAnulado_(row.Estado_Registro))
       .sort((a, b) => texto_(a.Pago_ID).localeCompare(texto_(b.Pago_ID)));
     if (!original || versionOperacionEdicionQTAS_(original, anteriores, pagosAnteriores) !== version) {
       throw new Error('La venta cambio desde que abriste el editor. Recarga antes de continuar.');
@@ -468,11 +467,9 @@ function intentarEdicionVentaAdministrativaQTAS_(payload, performance) {
     }
     const original = ventasRows.find(row =>
       numero_(row.Venta_ID) === id && !esRegistroAnulado_(row.Estado_Registro));
-    const detalle = leerObjetosConMeta_(ss.getSheetByName(QTAS.sheets.detalle)).filter(row =>
-      numero_(row.Venta_ID) === id && !esRegistroAnulado_(row.Estado_Registro))
+    const detalle = leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.detalle), 'Venta_ID', id).filter(row => !esRegistroAnulado_(row.Estado_Registro))
       .sort((a,b) => texto_(a.Detalle_ID).localeCompare(texto_(b.Detalle_ID)));
-    const pagos = leerObjetosConMeta_(pagosSheet).filter(row =>
-      numero_(row.Venta_ID) === id && !esRegistroAnulado_(row.Estado_Registro))
+    const pagos = leerObjetosPorIdNumericoQTAS_(pagosSheet, 'Venta_ID', id).filter(row => !esRegistroAnulado_(row.Estado_Registro))
       .sort((a,b) => texto_(a.Pago_ID).localeCompare(texto_(b.Pago_ID)));
     if (!original || versionOperacionEdicionQTAS_(original, detalle, pagos) !== texto_(payload.version)) {
       throw new Error('La venta cambio desde que abriste el editor. Recarga antes de continuar.');
@@ -488,7 +485,7 @@ function intentarEdicionVentaAdministrativaQTAS_(payload, performance) {
     if (mediosCambiados) {
       validarModeloSoloLecturaQTAS_({ sheetNames: [QTAS.sheets.distribucionIngresos], validarConfig: false });
       distribucionSheet = ss.getSheetByName(QTAS.sheets.distribucionIngresos);
-      distribuciones = leerObjetosConMeta_(distribucionSheet).filter(row => numero_(row.Venta_ID) === id);
+      distribuciones = leerObjetosPorIdNumericoQTAS_(distribucionSheet, 'Venta_ID', id);
     }
     pagos.forEach((row,i) => {
       const input = payload.pagos[i];
@@ -521,16 +518,15 @@ function intentarEdicionCompraAdministrativaQTAS_(payload, performance) {
     });
     const id = numero_(payload.compraId);
     const comprasSheet = ss.getSheetByName(QTAS.sheets.compras);
-    if (!listarComprasRecientesQTAS_().some(row => row.compraId === id)) {
+    const comprasRows = leerObjetosConMeta_(comprasSheet);
+    if (!listarComprasRecientesQTAS_(comprasRows, {}).some(row => row.compraId === id)) {
       throw new Error('La compra ya no esta entre las recientes.');
     }
-    const original = leerObjetosConMeta_(comprasSheet).find(row =>
+    const original = comprasRows.find(row =>
       numero_(row.Compra_ID) === id && !esRegistroAnulado_(row.Estado_Registro));
-    const detalle = leerObjetosConMeta_(ss.getSheetByName(QTAS.sheets.compraDetalle)).filter(row =>
-      numero_(row.Compra_ID) === id && !esRegistroAnulado_(row.Estado_Registro))
+    const detalle = leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.compraDetalle), 'Compra_ID', id).filter(row => !esRegistroAnulado_(row.Estado_Registro))
       .sort((a,b) => texto_(a.Compra_Detalle_ID).localeCompare(texto_(b.Compra_Detalle_ID)));
-    const origenes = leerObjetosConMeta_(ss.getSheetByName(QTAS.sheets.compraOrigenesFondos))
-      .filter(row => numero_(row.Compra_ID) === id);
+    const origenes = leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.compraOrigenesFondos), 'Compra_ID', id);
     if (!original || versionOperacionEdicionQTAS_(original, detalle, origenes) !== texto_(payload.version)) {
       throw new Error('La compra cambio desde que abriste el editor. Recarga antes de continuar.');
     }
@@ -544,6 +540,6 @@ function intentarEdicionCompraAdministrativaQTAS_(payload, performance) {
     return { ok: true, compraId: id, totalCompra: numero_(original.Total_Compra),
       selective: true, sinCambios: plan.length === 0, cambiosCeldas: plan.length,
       postProceso: { queued: false }, compraReciente: resumenCompraRecienteQTAS_(
-        Object.assign({}, original, { Medio_Pago: medio }), leerOrigenesFondosPorCompraQTAS_()[id]) };
+        Object.assign({}, original, { Medio_Pago: medio }), leerOrigenesFondosPorCompraQTAS_(origenes)[id]) };
   }, performance);
 }
