@@ -1794,5 +1794,84 @@ export const SCENARIOS = [
           'Cambio inesperado en ' + hoja);
       }
     }
+  },
+  {
+    id: 'cuadres_desde_formulario_sin_efectos_colaterales',
+    title: 'Marcar compras y ventas para cuadrar desde registro y edicion',
+    tags: ['compras', 'ventas', 'cuadres', 'edicion'],
+    run: async ctx => {
+      await ctx.reset();
+      const venta = await ctx.call('registrarVentaQTAS', ventaPayloadBase({
+        cliente: { nombre: 'Cliente Cuadre Formulario' },
+        lineas: [ventaLinea('AcSup', 1, 'g', 10000)],
+        pagos: [pagoLinea('Efectivo', 10000)],
+        pendienteCuadre: true,
+        pendienteEnvio: true,
+        tipoEntrega: 'Recoge'
+      }));
+      ctx.assert(venta.ok && venta.pendienteCuadre, 'La venta debe registrarse pendiente de cuadre.');
+      let pendientes = await ctx.call('getCuadresPendientesQTAS');
+      ctx.assert(pendientes.some(row => ctx.num(row.ventaId) === ctx.num(venta.ventaId)), 'La venta debe aparecer en cuadres.');
+      const hojasVenta = ['Ventas','Venta_Detalle','Pagos','Distribucion_Ingresos','Inventario_Movimientos','Inventario_Snapshot','Venta_Detalle_Costos_Calc'];
+      const antesVenta = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      await ctx.call('resolverVentaCuadreQTAS', { ventaId: venta.ventaId });
+      const editorVenta = await ctx.call('obtenerVentaParaEdicionQTAS', { ventaId: venta.ventaId });
+      ctx.equal(editorVenta.pendienteCuadre, false, 'El editor debe leer el estado resuelto.');
+      const editada = await ctx.call('editarVentaQTAS', { ...editorVenta, pendienteCuadre: true });
+      ctx.assert(editada.ok && editada.selective && editada.pendienteCuadre && !editada.backupId, 'Marcar cuadre no requiere backup.');
+      pendientes = await ctx.call('getCuadresPendientesQTAS');
+      ctx.equal(pendientes.length, 1, 'El cuadre no debe duplicarse.');
+      ctx.equal(String(pendientes[0].tipoEntrega), 'Recoge', 'Debe conservarse el seguimiento de entrega.');
+      const despuesVenta = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      for (const hoja of hojasVenta) {
+        ctx.equal(JSON.stringify(ctx.sheetRows(despuesVenta, hoja)), JSON.stringify(ctx.sheetRows(antesVenta, hoja)), 'El cuadre no debe modificar ' + hoja);
+      }
+
+      await ctx.reset();
+      const compra = await ctx.call('registrarCompraQTAS', compraPayloadBase({
+        proveedor: 'Proveedor Cuadre Formulario',
+        origenFondos: 'Caja',
+        lineas: [compraLinea('Insumo', 'Caja', 3, 'und', 3000, true)],
+        pendienteCuadre: true
+      }));
+      ctx.assert(compra.ok && compra.pendienteCuadre, 'La compra debe quedar pendiente de cuadre.');
+      const vecina = await ctx.call('registrarCompraQTAS', compraPayloadBase({
+        proveedor: 'Proveedor Vecino',
+        origenFondos: 'Caja',
+        lineas: [compraLinea('Insumo', 'CajaVecinaQA', 2, 'und', 2000, true)]
+      }));
+      let comprasPendientes = await ctx.call('getCuadresComprasPendientesQTAS');
+      ctx.equal(comprasPendientes.length, 1, 'Solo la compra marcada debe estar pendiente.');
+      ctx.equal(ctx.num(comprasPendientes[0].compraId), ctx.num(compra.compraId), 'ID de compra pendiente.');
+      const hojasCompra = ['Compras','Compra_Detalle','Costos_Referencia','Costo_Producto_Calc','Inventario_Movimientos','Inventario_Snapshot','Compra_Origenes_Fondos'];
+      const antesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      const cuadre = await ctx.call('cuadrarFondosCompraQTAS', {
+        compraId: compra.compraId,
+        aportes: { Caja: 1000, Steve: 0, Majo: 0, Mush: 2000 },
+        comentarioCuadre: 'Cuadre QA'
+      });
+      ctx.assert(cuadre.ok, 'Debe guardarse el cuadre.');
+      ctx.equal(cuadre.totalGeneralAntes, cuadre.totalGeneralDespues, 'Conservacion del total de fondos.');
+      comprasPendientes = await ctx.call('getCuadresComprasPendientesQTAS');
+      ctx.equal(comprasPendientes.length, 0, 'La compra cuadrada debe desaparecer de pendientes.');
+      const despuesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      for (const hoja of hojasCompra.filter(name => name !== 'Compra_Origenes_Fondos')) {
+        ctx.equal(JSON.stringify(ctx.sheetRows(despuesCompra, hoja)), JSON.stringify(ctx.sheetRows(antesCompra, hoja)), 'El cuadre no debe modificar ' + hoja);
+      }
+      const ajenas = state => ctx.sheetRows(state, 'Compra_Origenes_Fondos').filter(row => ctx.num(row.Compra_ID) === ctx.num(vecina.compraId));
+      ctx.equal(JSON.stringify(ajenas(despuesCompra)), JSON.stringify(ajenas(antesCompra)), 'El cuadre conserva las asignaciones de compras ajenas.');
+      const editorCompra = await ctx.call('obtenerCompraParaEdicionQTAS', { compraId: compra.compraId });
+      ctx.equal(editorCompra.pendienteCuadre, false, 'El editor debe leer el cuadre resuelto.');
+      const marcada = await ctx.call('editarCompraQTAS', { ...editorCompra, pendienteCuadre: true });
+      ctx.assert(marcada.ok && marcada.selective && marcada.pendienteCuadre && !marcada.backupId, 'La marca de cuadre debe usar edicion selectiva.');
+      comprasPendientes = await ctx.call('getCuadresComprasPendientesQTAS');
+      ctx.equal(comprasPendientes.length, 1, 'Debe reabrirse un solo pendiente.');
+      const final = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      for (const hoja of hojasCompra) {
+        ctx.equal(JSON.stringify(ctx.sheetRows(final, hoja)), JSON.stringify(ctx.sheetRows(despuesCompra, hoja)), 'Marcar cuadre no debe modificar ' + hoja);
+      }
+      const historial = await ctx.call('getPanelesHistorialQTAS');
+      ctx.assert(historial.cuadresComprasPendientes.some(row => ctx.num(row.compraId) === ctx.num(compra.compraId)), 'El historial consolidado debe incluir la compra.');
+    }
   }
 ];
