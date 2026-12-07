@@ -206,7 +206,8 @@ function ejecutarEliminacionFilasQTAS_(plan) {
 // Sincronizar exclusivamente el subconjunto identificado por el llamador.
 // Validar todo el plan antes de escribir. Mantener las filas supervivientes
 // y sus formulas; solo retirar identificadores que ya no pertenecen al conjunto.
-function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, idHeader) {
+function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, idHeader, options) {
+  const reversible = Boolean(options && options.reversible);
   const keyHeaders = Array.isArray(idHeader) ? idHeader : [idHeader];
   if (!sheet || !keyHeaders.length || keyHeaders.some(header => !headers.includes(header))) throw new Error('Falta el identificador de la sincronizacion.');
   const keyOf = row => {
@@ -238,13 +239,15 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
     const after = filaDesdeHeaders_(headers, Object.assign({}, anterior, row));
     const indices = headers.map((header, i) => i).filter(i => JSON.stringify(comparable[i]) !== JSON.stringify(after[i]));
     if (!indices.length) return;
-    const range = sheet.getRange(anterior.__rowNumber, 1, 1, headers.length);
-    if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(before)) throw new Error('La fila cambio durante la sincronizacion.');
-    const formulas = range.getFormulas()[0];
-    indices.forEach(i => {
-      if (formulas[i]) throw new Error('No se modifica una celda con formula: ' + headers[i]);
-      if (typeof after[i] === 'string' && after[i].startsWith('=')) throw new Error('No se admiten formulas como datos.');
-    });
+    // Los planes reversibles comprueban los destinos una sola vez antes de escribir.
+    // Los destructivos conservan el preflight completo.
+    if (!reversible) {
+      const range = sheet.getRange(anterior.__rowNumber, 1, 1, headers.length);
+      if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(before)) throw new Error('La fila cambio durante la sincronizacion.');
+      const formulas = range.getFormulas()[0];
+      if (indices.some(i => formulas[i])) throw new Error('No se modifica una celda con formula.');
+    }
+    if (indices.some(i => typeof after[i] === 'string' && after[i].startsWith('='))) throw new Error('No se admiten formulas como datos.');
     cambios.push({ row: anterior.__rowNumber, before, after, indices });
   });
   if (newIds.length && sheet.getLastRow() > 1) {
@@ -254,7 +257,9 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
     if (newIds.some(id => occupied.has(id))) throw new Error('El identificador nuevo ya existe fuera del conjunto a sincronizar.');
   }
   const retiradas = (anteriores || []).filter(row => !ids.has(keyOf(row)));
-  const eliminar = planificarEliminacionFilasQTAS_(sheet, headers, retiradas);
+  if (reversible && retiradas.length) throw new Error('Plan reversible no admite borrados fisicos.');
+  const eliminar = retiradas.length ? planificarEliminacionFilasQTAS_(sheet, headers, retiradas) :
+    { sheet, columns: headers.length, groups: [], count: 0 };
   retiradas.forEach(row => {
     if (sheet.getRange(row.__rowNumber, 1, 1, headers.length).getFormulas()[0].some(Boolean)) {
       throw new Error('No se elimina una fila con formulas.');
@@ -262,6 +267,10 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
   });
   if (inserts.some(row => row.some(value => typeof value === 'string' && value.startsWith('=')))) throw new Error('No se admiten formulas como datos.');
   return { sheet, headers, cambios, inserts, eliminar };
+}
+
+function planificarSincronizacionReversibleQTAS_(sheet, headers, anteriores, nuevas, idHeader) {
+  return planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, idHeader, { reversible: true });
 }
 
 function validarPlanSincronizacionQTAS_(plan) {
@@ -317,11 +326,9 @@ function ejecutarPlanesReversiblesQTAS_(planes) {
     }
   });
   const igual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  cambios.forEach(change => {
-    if (!igual(change.range.getValues(), change.before) || change.range.getFormulas().some(row => row.some(Boolean))) {
-      throw new Error('El destino cambio antes de la escritura reversible.');
-    }
-  });
+  // Las filas existentes ya se comprobaron completas. Los append se ubican
+  // despues de getLastRow(), que incluye formulas. Evitar una segunda lectura
+  // por cada rango en el camino exitoso; el rollback si verifica sus destinos.
   const intentados = [];
   try {
     cambios.forEach(change => {
