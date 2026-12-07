@@ -46,7 +46,7 @@ function obtenerCompraParaEdicionQTAS(payload) {
     medioPago: texto_(compra.Medio_Pago),
     comentarioCompra: texto_(compra.Comentario_Compra),
     origenFondos: texto_(origen && origen.Origen_Fondos),
-    pendienteCuadre: Boolean((leerCuadreCompraQTAS_(ss, compraId) || {}).Estado_Cuadre === QTAS.status.cuadre.pendiente),
+    pendienteCuadre: esPendienteCuadreCompraQTAS_(leerCuadreCompraQTAS_(ss, compraId)),
     lineas: detalle.map(row => ({
       tipoItem: texto_(row.Tipo_Item), item: texto_(row.Item),
       cantidad: numero_(row.Cantidad), unidad: texto_(row.Unidad),
@@ -124,8 +124,9 @@ function editarCompraCompletaQTAS_(payload) {
       linea: linea, index: index, productosActivosIndex: productos, itemsCatalogoIndex: catalogo
     }));
     const totalCompra = redondear_(sumar_(nuevas.map(row => row.Costo_Total_Linea)));
-    const conservarFondos = preservarFondosEdicionCompraQTAS_(original, anteriores, nuevas, prevOrigen, payload);
-    const origenes = conservarFondos ? { rows: prevOrigen } : construirFilasCompraOrigenesFondosQTAS_({
+    const cuadreAnterior = leerCuadreCompraQTAS_(ss, compraId);
+    const fondos = preservarFondosEdicionCompraQTAS_(original, anteriores, nuevas, prevOrigen, payload, cuadreAnterior);
+    const origenes = fondos.conservar ? { rows: prevOrigen } : construirFilasCompraOrigenesFondosQTAS_({
       compraId: compraId, fechaCompra: fechaBase,
       origenFondos: normalizarOrigenFondosQTAS_(payload.origenFondos),
       lineas: nuevas, comentarioCompra: texto_(payload.comentarioCompra)
@@ -136,8 +137,7 @@ function editarCompraCompletaQTAS_(payload) {
       Total_Compra: totalCompra, Medio_Pago: medioPago,
       Comentario_Compra: texto_(payload.comentarioCompra)
     });
-    if (payload.pendienteCuadre === true) hojaCuadreComprasQTAS_(ss, true);
-    leerCuadreCompraQTAS_(ss, compraId);
+    if (payload.pendienteCuadre === true || fondos.ajuste) hojaCuadreComprasQTAS_(ss, true);
     const planes = [
       planEdicionPorIdQTAS_(comprasSheet, [original], [actualizada], 'Compra_ID'),
       planEdicionPorIdQTAS_(detalleSheet, anteriores, nuevas, 'Compra_Detalle_ID'),
@@ -151,6 +151,9 @@ function editarCompraCompletaQTAS_(payload) {
       });
     const costosAfectados = clavesCostoCompraAfectadasQTAS_(anteriores.concat(nuevas,
       leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.costosReferencia), 'Compra_ID', compraId)));
+    // Registrar el ajuste antes de modificar importes. Si falla la edicion,
+    // queda un pendiente revisable, nunca una diferencia sin seguimiento.
+    if (fondos.ajuste) guardarPendienteCuadreCompraQTAS_(ss, compraId, true, false, ahora, true);
     // Retirar solo los movimientos de ESTA compra si cambio su fuente.
     if (stockHaCambiado) eliminarMovimientosInventarioPorFuentesQTAS_({ ss: ss, compraId: compraId });
     planes.forEach(ejecutarSincronizacionPorIdQTAS_);
@@ -158,12 +161,14 @@ function editarCompraCompletaQTAS_(payload) {
     const postProceso = encolarPostProcesoCompraQTAS_({
       spreadsheetId: ss.getId(), compraId: compraId, programar: true, forzarCostos: true
     });
-    const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, false);
+    const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, false, ahora, fondos.ajuste);
     limpiarCachesEjecucionQTAS_();
     return {
-      ok: true, compraId: compraId, totalCompra: totalCompra, pendienteCuadre: pendienteCuadre, backupId: backup.backupFileId,
+      ok: true, compraId: compraId, totalCompra: totalCompra, pendienteCuadre: pendienteCuadre, ajustePendiente: fondos.ajuste,
+      diferenciaPendiente: fondos.conservar ? redondear_(totalCompra - sumar_(prevOrigen.map(row => numero_(row.Monto_Asignado)))) : 0,
+      backupId: backup.backupFileId,
       postProceso: postProceso, compraReciente: resumenCompraRecienteQTAS_(actualizada,
-        leerOrigenesFondosPorCompraQTAS_()[compraId])
+        leerOrigenesFondosPorCompraQTAS_(origenes.rows)[compraId])
     };
   });
 }
@@ -409,27 +414,35 @@ function ventaEdicionAdministrativaQTAS_(original, detalle, pagos, payload) {
 
 // Un cuadre manual es un hecho financiero, no una regla que se pueda
 // reconstruir a partir de la primera fila del origen de fondos.
-function preservarFondosEdicionCompraQTAS_(original, anteriores, nuevas, origenes, payload) {
+function preservarFondosEdicionCompraQTAS_(original, anteriores, nuevas, origenes, payload, seguimiento) {
   const filas = origenes || [];
-  if (!filas.length) return false;
+  if (!filas.length) {
+    if (esPendienteCuadreCompraQTAS_(seguimiento) && seguimiento.Estado_Cuadre === 'Pendiente ajuste') {
+      throw new Error('Faltan los aportes historicos del ajuste pendiente.');
+    }
+    return { conservar: false, ajuste: false };
+  }
   const origen = normalizarOrigenFondosQTAS_(filas[0].Origen_Fondos);
-  const manual = filas.some(row => /cuadre/i.test(texto_(row.Fuente_Registro)) ||
+  const ajustePrevio = Boolean(seguimiento && seguimiento.Estado_Cuadre === 'Pendiente ajuste');
+  const manual = ajustePrevio || filas.some(row => /cuadre/i.test(texto_(row.Fuente_Registro)) ||
     normalizarOrigenFondosQTAS_(row.Origen_Fondos) !== origen);
   const mismaFecha = fechaInput_(original.Fecha_Compra) === texto_(payload.fechaCompra);
   const mismoOrigen = origen === normalizarOrigenFondosQTAS_(payload.origenFondos);
-  const index = new Map((anteriores || []).map(row => [texto_(row.Compra_Detalle_ID), row]));
-  const mismosImportes = index.size === anteriores.length && anteriores.length === nuevas.length &&
+  const index = new Map(anteriores.map(row => [texto_(row.Compra_Detalle_ID), row]));
+  const mismasReferencias = index.size === anteriores.length && anteriores.length === nuevas.length &&
     nuevas.every(row => {
       const anterior = index.get(texto_(row.Compra_Detalle_ID));
       return anterior && texto_(anterior.Item) === texto_(row.Item) &&
         texto_(anterior.Tipo_Item) === texto_(row.Tipo_Item) &&
-        texto_(anterior.Unidad) === texto_(row.Unidad) &&
-        Math.abs(numero_(anterior.Costo_Total_Linea) - numero_(row.Costo_Total_Linea)) <= 0.009;
+        texto_(anterior.Unidad) === texto_(row.Unidad);
     });
-  if (manual && (!mismaFecha || !mismoOrigen || !mismosImportes)) {
-    throw new Error('Esta compra tiene fondos cuadrados manualmente. No se pueden cambiar fecha, origen, items o importes sin reconciliar sus aportes.');
+  const mismosImportes = mismasReferencias && nuevas.every(row =>
+    Math.abs(numero_(index.get(texto_(row.Compra_Detalle_ID)).Costo_Total_Linea) -
+      numero_(row.Costo_Total_Linea)) <= 0.009);
+  if (manual && (!mismaFecha || !mismoOrigen || !mismasReferencias)) {
+    throw new Error('Esta compra tiene aportes manuales. Conserva fecha, origen y referencias; puedes corregir cantidades e importes y cuadrar la diferencia.');
   }
-  if (!mismaFecha || !mismoOrigen || !mismosImportes) return false;
+  if (!manual && (!mismaFecha || !mismoOrigen || !mismosImportes)) return { conservar: false, ajuste: false };
   const filasPorDetalle = {};
   filas.forEach(row => {
     const id = texto_(row.Compra_Detalle_ID);
@@ -437,8 +450,10 @@ function preservarFondosEdicionCompraQTAS_(original, anteriores, nuevas, origene
     if (!filasPorDetalle[id]) filasPorDetalle[id] = [];
     filasPorDetalle[id].push(row);
   });
-  validarAsignacionesActualesCompraQTAS_({ detalles: anteriores, filasPorDetalle });
-  return true;
+  const datos = { detalles: anteriores, filasCompra: filas, filasPorDetalle };
+  if (ajustePrevio) validarAsignacionesHistoricasAjusteCompraQTAS_(datos);
+  else validarAsignacionesActualesCompraQTAS_(datos);
+  return { conservar: true, ajuste: ajustePrevio || !mismosImportes };
 }
 
 function compraEdicionSoloMedioQTAS_(original, detalle, origenes, payload) {
@@ -619,7 +634,7 @@ function intentarEdicionCompraAdministrativaQTAS_(payload, performance) {
     const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, id, payload.pendienteCuadre, false);
     limpiarCachesEjecucionQTAS_();
     return { pendienteCuadre: pendienteCuadre, ok: true, compraId: id, totalCompra: numero_(original.Total_Compra),
-      selective: true, sinCambios: plan.length === 0 && pendienteCuadre === Boolean(cuadreAnterior && cuadreAnterior.Estado_Cuadre === QTAS.status.cuadre.pendiente), cambiosCeldas: plan.length,
+      selective: true, sinCambios: plan.length === 0 && pendienteCuadre === esPendienteCuadreCompraQTAS_(cuadreAnterior), cambiosCeldas: plan.length,
       postProceso: { queued: false }, compraReciente: resumenCompraRecienteQTAS_(
         Object.assign({}, original, { Medio_Pago: medio, Comentario_Compra: texto_(payload.comentarioCompra) }), leerOrigenesFondosPorCompraQTAS_(origenes)[id]) };
   }, performance);
