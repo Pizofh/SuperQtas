@@ -329,7 +329,6 @@ function registrarPagoPendienteQTAS(payload) {
       let ss;
       let ventasSheet;
       let pagosSheet;
-      let pagosNextRow;
       let ventaHeaders;
       let pagoHeaders;
 
@@ -341,7 +340,6 @@ function registrarPagoPendienteQTAS(payload) {
         ]);
         ventasSheet = sheets[QTAS.sheets.ventas];
         pagosSheet = sheets[QTAS.sheets.pagos];
-        pagosNextRow = pagosSheet.getLastRow() + 1;
         ventaHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.ventas] : getHeaders_(ventasSheet);
         pagoHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.pagos] : getHeaders_(pagosSheet);
       });
@@ -419,14 +417,15 @@ function registrarPagoPendienteQTAS(payload) {
         )
       });
 
-      const planVenta = planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders, [venta], [Object.assign({}, venta, {
-        Total_Pagado: ventaActualizada.Total_Pagado, Saldo: ventaActualizada.Saldo, Estado_Pago: ventaActualizada.Estado_Pago
-      })], 'Venta_ID');
-      const planPago = planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders, [], [pagoObj], 'Pago_ID');
-      medirBloqueRendimientoQTAS_(performance, 'escribirPagoYSaldo', () => ejecutarPlanesReversiblesQTAS_([planPago, planVenta]));
-      medirBloqueRendimientoQTAS_(performance, 'sincronizarDistribucion', () => {
-        sincronizarDistribucionVentaQTAS_(ventaId);
-      });
+      const ventaDistribucion = completarSnapshotDistribucionVentaFilaQTAS_(ventaActualizada, distributionCache);
+      const pagosDistribucion = pagosAnteriores.map(row => completarSnapshotDistribucionPagoFilaQTAS_(row, distributionCache)).concat([pagoObj]);
+      const distribucionSheet = ss.getSheetByName(QTAS.sheets.distribucionIngresos);
+      const planVenta = planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders, [venta], [ventaDistribucion], 'Venta_ID');
+      const planPago = planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders, pagosAnteriores, pagosDistribucion, 'Pago_ID');
+      const distribucion = medirBloqueRendimientoQTAS_(performance, 'planDistribucion', () =>
+        planDistribucionVentaQTAS_(distribucionSheet, getHeaders_(distribucionSheet), ventaDistribucion, pagosDistribucion));
+      medirBloqueRendimientoQTAS_(performance, 'escribirPagoSaldoDistribucion', () =>
+        ejecutarPlanesReversiblesQTAS_([planPago, planVenta, distribucion.plan]));
 
       let dashboard = null;
       if (payload.devolverDashboard !== false) {
