@@ -159,12 +159,12 @@ function registrarVentaQTAS(payload) {
         .concat(pagosPreparados.rows.map(row => construirFilaDistribucionPagoQTAS_(row, ventaObj)));
       const planes = medirBloqueRendimientoQTAS_(performance, 'planRegistroVenta', () => {
         const result = [
-          planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders, [], [ventaObj], 'Venta_ID'),
-          planificarSincronizacionPorIdQTAS_(detalleSheet, detalleHeaders, [], detalleVenta, 'Detalle_ID'),
-          planificarSincronizacionPorIdQTAS_(distribucionSheet, distribucionHeaders, [], distribucionRows, 'Distribucion_ID')
+          planificarSincronizacionReversibleQTAS_(ventasSheet, ventaHeaders, [], [ventaObj], 'Venta_ID'),
+          planificarSincronizacionReversibleQTAS_(detalleSheet, detalleHeaders, [], detalleVenta, 'Detalle_ID'),
+          planificarSincronizacionReversibleQTAS_(distribucionSheet, distribucionHeaders, [], distribucionRows, 'Distribucion_ID')
         ];
         if (pagosPreparados.rows.length) result.push(
-          planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders, [], pagosPreparados.rows, 'Pago_ID'));
+          planificarSincronizacionReversibleQTAS_(pagosSheet, pagoHeaders, [], pagosPreparados.rows, 'Pago_ID'));
         return result;
       });
       medirBloqueRendimientoQTAS_(performance, 'escribirRegistroVenta', () => ejecutarPlanesReversiblesQTAS_(planes));
@@ -387,8 +387,8 @@ function registrarPagoPendienteQTAS(payload) {
       const ventaDistribucion = completarSnapshotDistribucionVentaFilaQTAS_(ventaActualizada, distributionCache);
       const pagosDistribucion = pagosAnteriores.map(row => completarSnapshotDistribucionPagoFilaQTAS_(row, distributionCache)).concat([pagoObj]);
       const distribucionSheet = ss.getSheetByName(QTAS.sheets.distribucionIngresos);
-      const planVenta = planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders, [venta], [ventaDistribucion], 'Venta_ID');
-      const planPago = planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders, pagosAnteriores, pagosDistribucion, 'Pago_ID');
+      const planVenta = planificarSincronizacionReversibleQTAS_(ventasSheet, ventaHeaders, [venta], [ventaDistribucion], 'Venta_ID');
+      const planPago = planificarSincronizacionReversibleQTAS_(pagosSheet, pagoHeaders, pagosAnteriores, pagosDistribucion, 'Pago_ID');
       const distribucion = medirBloqueRendimientoQTAS_(performance, 'planDistribucion', () =>
         planDistribucionVentaQTAS_(distribucionSheet, getHeaders_(distribucionSheet), ventaDistribucion, pagosDistribucion));
       medirBloqueRendimientoQTAS_(performance, 'escribirPagoSaldoDistribucion', () =>
