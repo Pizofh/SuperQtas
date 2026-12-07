@@ -443,6 +443,54 @@ export const SCENARIOS = [
     }
   },
   {
+    id: 'registros_consecutivos_en_cola',
+    title: 'Compras y ventas consecutivas confirman registros antes de procesar lotes',
+    tags: ['compras', 'ventas', 'queue'],
+    run: async ctx => {
+      await ctx.reset();
+      const producto = 'ProdColaQA';
+      await ctx.call('guardarProductoConfiguracionQTAS', { producto, unidad: 'und', activo: true });
+      const compras = [];
+      for (let i = 0; i < 2; i++) {
+        const resp = await ctx.call('registrarCompraQTAS', compraPayloadBase({
+          proveedor: 'Proveedor Cola ' + i,
+          procesarPostCompraSincrono: false, programarPostCompra: false,
+          lineas: [compraLinea('Producto', producto, 5, 'und', 50000, true)]
+        }));
+        ctx.assert(resp.ok && resp.postProceso.queued, 'Compra confirmada con postproceso pendiente.');
+        compras.push(resp);
+      }
+      const ventas = [];
+      for (let i = 0; i < 2; i++) {
+        const resp = await ctx.call('registrarVentaQTAS', ventaPayloadBase({
+          cliente: { nombre: 'Cliente Cola ' + i },
+          procesarPostVentaSincrono: false, programarPostVenta: false,
+          lineas: [ventaLinea(producto, 1, 'und', 15000)],
+          pagos: [pagoLinea('Efectivo', 15000)]
+        }));
+        ctx.assert(resp.ok && resp.postProceso.queued, 'Venta confirmada con postproceso pendiente.');
+        ventas.push(resp);
+      }
+      ctx.assert(compras[0].compraId !== compras[1].compraId, 'IDs de compra distintos.');
+      ctx.assert(ventas[0].ventaId !== ventas[1].ventaId, 'IDs de venta distintos.');
+      const previo = await snapshotLigero(ctx, { sheetNames: ['Compras','Compra_Detalle','Ventas','Venta_Detalle','Pagos','Distribucion_Ingresos','Inventario_Movimientos'] });
+      for (const sheet of ['Compras','Compra_Detalle','Ventas','Venta_Detalle','Pagos']) ctx.equal(ctx.sheetRows(previo,sheet).length,2,'Registros confirmados: '+sheet);
+      ctx.equal(ctx.sheetRows(previo,'Distribucion_Ingresos').length,4,'Distribucion confirmada antes del worker.');
+      ctx.equal(ctx.sheetRows(previo,'Inventario_Movimientos').length,0,'El registro no debe procesar inventario sincronicamente.');
+      const compraWorker = await ctx.call('procesarColaPostCompraQTAS');
+      ctx.assert(compraWorker.ok && compraWorker.pending === 0,'Drenar compras en lote.');
+      ctx.equal(ctx.num(compraWorker.processed),2,'Dos compras procesadas.');
+      const ventaWorker = await ctx.call('procesarColaPostVentaQTAS');
+      ctx.assert(ventaWorker.ok && ventaWorker.pending === 0,'Drenar ventas en lote.');
+      ctx.equal(ctx.num(ventaWorker.processed),2,'Dos ventas procesadas.');
+      const final = await snapshotLigero(ctx, { sheetNames: ['Compras','Compra_Detalle','Ventas','Venta_Detalle','Pagos','Distribucion_Ingresos','Inventario_Snapshot','Venta_Detalle_Costos_Calc'] });
+      for (const sheet of ['Compras','Compra_Detalle','Ventas','Venta_Detalle','Pagos','Distribucion_Ingresos']) assertSameSnapshotRows(ctx,ctx.sheetRows(final,sheet),ctx.sheetRows(previo,sheet),'El postproceso no debe modificar '+sheet);
+      const stock = ctx.findRow(final,'Inventario_Snapshot',row => row.Tipo_Item === 'Producto' && row.Item === producto && row.Unidad === 'und','Stock del lote.');
+      ctx.equal(ctx.num(stock.Stock_Actual),8,'Diez unidades compradas menos dos vendidas.');
+      ctx.equal(ctx.sheetRows(final,'Venta_Detalle_Costos_Calc').length,2,'Analitica de ambas ventas.');
+    }
+  },
+  {
     id: 'pago_pendiente_completa_deuda',
     title: 'Pago pendiente que completa una venta parcial',
     tags: ['ventas', 'pagos', 'deuda'],
