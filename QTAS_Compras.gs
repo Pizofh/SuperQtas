@@ -9,8 +9,9 @@ function getCatalogoComprasQTAS() {
     .map(row => row.medioPago);
 
   const costosVigentes = listarCostosVigentesQTAS_();
-  const comprasRecientes = listarComprasRecientesQTAS_();
-  const proveedores = leerObjetos_(ss.getSheetByName(QTAS.sheets.compras))
+  const compras = leerObjetos_(ss.getSheetByName(QTAS.sheets.compras));
+  const comprasRecientes = listarComprasRecientesQTAS_(compras);
+  const proveedores = compras
     .map(row => texto_(row.Proveedor))
     .filter(Boolean)
     .filter((value, index, array) => array.indexOf(value) === index)
@@ -753,12 +754,12 @@ function listarCostosVigentesQTAS_() {
     }));
 }
 
-function listarComprasRecientesQTAS_() {
+function listarComprasRecientesQTAS_(compras, origenes) {
   const ss = SpreadsheetApp.getActive();
   const sheet = ss.getSheetByName(QTAS.sheets.compras);
-  const origenesPorCompra = leerOrigenesFondosPorCompraQTAS_();
+  const origenesPorCompra = origenes || leerOrigenesFondosPorCompraQTAS_();
 
-  return leerObjetos_(sheet)
+  return (compras || leerObjetos_(sheet))
     .filter(row => numero_(row.Compra_ID) > 0 && !esRegistroAnulado_(row.Estado_Registro))
     .sort((a, b) => {
       const fechaA = valorFechaCompraCanonicaQTAS_(a, new Date());
@@ -1151,7 +1152,7 @@ function construirCompraOrigenIdQTAS_(compraDetalleId, aportante, origenFondos) 
   return `COF-${detalle}${sufijoOrigen}-${persona}`.slice(0, 99);
 }
 
-function leerOrigenesFondosPorCompraQTAS_() {
+function leerOrigenesFondosPorCompraQTAS_(rows) {
   const ss = SpreadsheetApp.getActive();
   const sheet = ss.getSheetByName(QTAS.sheets.compraOrigenesFondos);
 
@@ -1163,7 +1164,7 @@ function leerOrigenesFondosPorCompraQTAS_() {
     return {};
   }
 
-  return leerObjetos_(sheet).reduce((acc, row) => {
+  return (rows || leerObjetos_(sheet)).reduce((acc, row) => {
     const compraId = numero_(row.Compra_ID);
     if (compraId <= 0) return acc;
     if (!acc[compraId]) {
