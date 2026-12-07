@@ -348,11 +348,12 @@ function registrarPagoPendienteQTAS(payload) {
         pagoHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.pagos] : getHeaders_(pagosSheet);
       });
 
-      const ventas = medirBloqueRendimientoQTAS_(performance, 'leerVentas', () =>
-        leerObjetosConMeta_(ventasSheet)
-      );
       const ventaId = numero_(payload.ventaId);
-      const venta = ventas.find(row => numero_(row.Venta_ID) === ventaId);
+      const ventas = medirBloqueRendimientoQTAS_(performance, 'leerVentaPorId', () =>
+        leerObjetosPorIdNumericoQTAS_(ventasSheet, 'Venta_ID', ventaId)
+      );
+      if (ventas.length > 1) throw new Error('Venta duplicada. Reconciliar antes de registrar un pago.');
+      const venta = ventas[0];
 
       if (!venta) {
         throw new Error('No se encontro la venta pendiente.');
@@ -388,8 +389,10 @@ function registrarPagoPendienteQTAS(payload) {
         )
       );
 
+      const pagosAnteriores = medirBloqueRendimientoQTAS_(performance, 'leerPagosPorVenta', () =>
+        leerObjetosPorIdNumericoQTAS_(pagosSheet, 'Venta_ID', ventaId));
       const pagoId = medirBloqueRendimientoQTAS_(performance, 'calcularPagoId', () =>
-        siguientePagoIdVentaQTAS_(pagoSheetRowsQTAS_(pagosSheet), ventaId)
+        siguientePagoIdVentaQTAS_(pagosAnteriores, ventaId)
       );
 
       const fechaPagoMomento = combinarFechaYHora_(fechaPago, ahora);
@@ -408,10 +411,6 @@ function registrarPagoPendienteQTAS(payload) {
       };
       const pagoRow = filaDesdeHeaders_(pagoHeaders, pagoObj);
 
-      medirBloqueRendimientoQTAS_(performance, 'escribirPago', () => {
-        escribirFilasDesdeFilaQTAS_(pagosSheet, pagosNextRow, [pagoRow]);
-      });
-
       const totalPagadoActualizado = redondear_(numero_(ventaActual.Total_Pagado) + monto);
       const saldoActualizado = redondear_(Math.max(numero_(ventaActual.Total_Venta) - totalPagadoActualizado, 0));
       const ventaActualizada = Object.assign({}, ventaActual, {
@@ -424,9 +423,12 @@ function registrarPagoPendienteQTAS(payload) {
         )
       });
 
-      medirBloqueRendimientoQTAS_(performance, 'actualizarVenta', () => {
-        actualizarFilaObjeto_(ventasSheet, venta.__rowNumber, ventaHeaders, ventaActualizada);
-      });
+      const planVenta = planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders, [venta], [Object.assign({}, venta, {
+        Total_Pagado: ventaActualizada.Total_Pagado, Saldo: ventaActualizada.Saldo, Estado_Pago: ventaActualizada.Estado_Pago
+      })], 'Venta_ID');
+      const planPago = planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders, [], [pagoObj], 'Pago_ID');
+      medirBloqueRendimientoQTAS_(performance, 'escribirPago', () => ejecutarSincronizacionPorIdQTAS_(planPago));
+      medirBloqueRendimientoQTAS_(performance, 'actualizarVenta', () => ejecutarSincronizacionPorIdQTAS_(planVenta));
       medirBloqueRendimientoQTAS_(performance, 'sincronizarDistribucion', () => {
         sincronizarDistribucionVentaQTAS_(ventaId);
       });
@@ -1682,8 +1684,14 @@ function pagoSheetRowsQTAS_(sheet) {
 }
 
 function siguientePagoIdVentaQTAS_(pagos, ventaId) {
-  const correlativo = pagos.filter(row => numero_(row.Venta_ID) === numero_(ventaId)).length + 1;
-  return siguientePagoIdVentaSimpleQTAS_(ventaId, correlativo);
+  const prefix = `P-${String(ventaId).padStart(6, '0')}-`;
+  const existentes = pagos.filter(row => numero_(row.Venta_ID) === numero_(ventaId));
+  const max = existentes.reduce((value, row) => {
+    const id = texto_(row.Pago_ID);
+    const suffix = id.startsWith(prefix) ? id.slice(prefix.length) : '';
+    return /^\d+$/.test(suffix) ? Math.max(value, Number(suffix)) : value;
+  }, existentes.length);
+  return siguientePagoIdVentaSimpleQTAS_(ventaId, max + 1);
 }
 
 function siguientePagoIdVentaSimpleQTAS_(ventaId, correlativo) {
