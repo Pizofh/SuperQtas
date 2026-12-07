@@ -1722,5 +1722,77 @@ export const SCENARIOS = [
       ctx.equal(salidas.length, 1, 'La venta editada debe registrar una sola salida de inventario.');
       ctx.equal(ctx.num(salidas[0].Cantidad), 2, 'La salida de inventario debe corresponder a la nueva cantidad.');
     }
+  },
+  {
+    id: 'edicion_selectiva_sin_recalculo',
+    title: 'Cambiar medio de pago conserva inventario, costos y asignaciones',
+    tags: ['edicion', 'ventas', 'compras', 'smoke'],
+    run: async ctx => {
+      await ctx.reset();
+      const catalogo = await ctx.call('getCatalogoQTAS', '2026-06-20');
+      const medios = catalogo.mediosPago || [];
+      const inicial = medios.find(m => m === 'Efectivo');
+      const nuevo = medios.find(m => m !== inicial);
+      ctx.assert(inicial && nuevo, 'QA requiere dos medios de pago activos.');
+      const venta = await ctx.call('registrarVentaQTAS', ventaPayloadBase({
+        cliente: { nombre: 'Cliente Edicion Selectiva' },
+        lineas: [ventaLinea('AcSup', 1, 'g', 10000)],
+        pagos: [pagoLinea(inicial, 10000)]
+      }));
+      const ventaOriginal = await ctx.call('obtenerVentaParaEdicionQTAS', { ventaId: venta.ventaId });
+      const hojasVenta = ['Ventas', 'Venta_Detalle', 'Pagos', 'Distribucion_Ingresos',
+        'Inventario_Movimientos', 'Inventario_Snapshot', 'Venta_Detalle_Costos_Calc',
+        'Producciones', 'Produccion_Detalle'];
+      const antes = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      const payload = {
+        ...ventaOriginal,
+        pagos: ventaOriginal.pagos.map(p => ({ ...p, medio: nuevo }))
+      };
+      const resultado = await ctx.call('editarVentaQTAS', payload);
+      ctx.assert(resultado.ok && resultado.selective && !resultado.backupId &&
+        !resultado.postProceso.queued, 'La edicion administrativa no debe copiar ni encolar.');
+      ctx.equal(resultado.cambiosCeldas, 2, 'Solo medio de pago y su distribucion deben cambiar.');
+      const despues = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      for (const hoja of hojasVenta) {
+        const esperado = ctx.sheetRows(antes, hoja).map(row =>
+          hoja === 'Pagos' || (hoja === 'Distribucion_Ingresos' && row.Fuente_Tipo === 'Pago')
+            ? { ...row, Medio_Pago: nuevo } : row);
+        ctx.equal(JSON.stringify(ctx.sheetRows(despues, hoja)), JSON.stringify(esperado),
+          'Cambio inesperado en ' + hoja);
+      }
+      const recargada = await ctx.call('obtenerVentaParaEdicionQTAS', { ventaId: venta.ventaId });
+      const sinCambios = await ctx.call('editarVentaQTAS', recargada);
+      ctx.assert(sinCambios.ok && sinCambios.sinCambios && sinCambios.cambiosCeldas === 0,
+        'Guardar sin cambios debe ser una operacion vacia.');
+      let rechazo = false;
+      try { await ctx.call('editarVentaQTAS', payload); } catch (_) { rechazo = true; }
+      ctx.assert(rechazo, 'Una version anterior debe rechazarse.');
+      const trasRechazo = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      for (const hoja of hojasVenta) {
+        ctx.equal(JSON.stringify(ctx.sheetRows(trasRechazo, hoja)),
+          JSON.stringify(ctx.sheetRows(despues, hoja)), 'El rechazo no debe escribir en ' + hoja);
+      }
+
+      await ctx.reset();
+      const compra = await ctx.call('registrarCompraQTAS', compraPayloadBase({
+        medioPago: inicial,
+        lineas: [compraLinea('Insumo', 'Caja', 3, 'und', 3000, true, 'Inicial')]
+      }));
+      const compraOriginal = await ctx.call('obtenerCompraParaEdicionQTAS', { compraId: compra.compraId });
+      const hojasCompra = ['Compras', 'Compra_Detalle', 'Compra_Origenes_Fondos',
+        'Costos_Referencia', 'Costo_Producto_Calc', 'Inventario_Movimientos', 'Inventario_Snapshot'];
+      const antesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      const resultadoCompra = await ctx.call('editarCompraQTAS', { ...compraOriginal, medioPago: nuevo });
+      ctx.assert(resultadoCompra.ok && resultadoCompra.selective && !resultadoCompra.backupId &&
+        !resultadoCompra.postProceso.queued, 'Editar medio de compra no debe copiar ni encolar.');
+      ctx.equal(resultadoCompra.cambiosCeldas, 1, 'Solo el medio de compra debe cambiar.');
+      const despuesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      for (const hoja of hojasCompra) {
+        const esperado = ctx.sheetRows(antesCompra, hoja).map(row =>
+          hoja === 'Compras' ? { ...row, Medio_Pago: nuevo } : row);
+        ctx.equal(JSON.stringify(ctx.sheetRows(despuesCompra, hoja)), JSON.stringify(esperado),
+          'Cambio inesperado en ' + hoja);
+      }
+    }
   }
 ];
