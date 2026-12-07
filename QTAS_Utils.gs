@@ -203,6 +203,85 @@ function ejecutarEliminacionFilasQTAS_(plan) {
   return plan.count;
 }
 
+// Sincronizar exclusivamente el subconjunto identificado por el llamador.
+// Validar todo el plan antes de escribir. Mantener las filas supervivientes
+// y sus formulas; solo retirar identificadores que ya no pertenecen al conjunto.
+function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, idHeader) {
+  if (!sheet || !headers.includes(idHeader)) throw new Error('Falta el identificador de la sincronizacion.');
+  const existentes = new Map();
+  (anteriores || []).forEach(row => {
+    const id = texto_(row[idHeader]);
+    if (!id || existentes.has(id)) throw new Error('Identificador previo faltante o duplicado: ' + idHeader);
+    existentes.set(id, row);
+  });
+  const ids = new Set();
+  const cambios = [];
+  const inserts = [];
+  (nuevas || []).forEach(row => {
+    const id = texto_(row[idHeader]);
+    if (!id || ids.has(id)) throw new Error('Identificador nuevo faltante o duplicado: ' + idHeader);
+    ids.add(id);
+    const anterior = existentes.get(id);
+    if (!anterior) {
+      inserts.push(filaDesdeHeaders_(headers, row));
+      return;
+    }
+    const before = filaDesdeHeaders_(headers, anterior);
+    const after = filaDesdeHeaders_(headers, Object.assign({}, anterior, row));
+    const indices = headers.map((header, i) => i).filter(i => JSON.stringify(before[i]) !== JSON.stringify(after[i]));
+    if (!indices.length) return;
+    const range = sheet.getRange(anterior.__rowNumber, 1, 1, headers.length);
+    if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(before)) throw new Error('La fila cambio durante la sincronizacion.');
+    const formulas = range.getFormulas()[0];
+    indices.forEach(i => {
+      if (formulas[i]) throw new Error('No se modifica una celda con formula: ' + headers[i]);
+      if (typeof after[i] === 'string' && after[i].startsWith('=')) throw new Error('No se admiten formulas como datos.');
+    });
+    cambios.push({ row: anterior.__rowNumber, before, after, indices });
+  });
+  const retiradas = (anteriores || []).filter(row => !ids.has(texto_(row[idHeader])));
+  const eliminar = planificarEliminacionFilasQTAS_(sheet, headers, retiradas);
+  retiradas.forEach(row => {
+    if (sheet.getRange(row.__rowNumber, 1, 1, headers.length).getFormulas()[0].some(Boolean)) {
+      throw new Error('No se elimina una fila con formulas.');
+    }
+  });
+  if (inserts.some(row => row.some(value => typeof value === 'string' && value.startsWith('=')))) throw new Error('No se admiten formulas como datos.');
+  return { sheet, headers, cambios, inserts, eliminar };
+}
+
+function ejecutarSincronizacionPorIdQTAS_(plan) {
+  // Revalidar antes de escribir, incluso si el plan se preparo junto con otros.
+  plan.cambios.forEach(change => {
+    const range = plan.sheet.getRange(change.row, 1, 1, plan.headers.length);
+    if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(change.before) ||
+        change.indices.some(i => range.getFormulas()[0][i])) throw new Error('La fila cambio antes de escribir.');
+  });
+  plan.eliminar.groups.forEach(group => {
+    const range = plan.sheet.getRange(group.startRow, 1, group.values.length, plan.headers.length);
+    if (JSON.stringify(range.getValues()) !== JSON.stringify(group.values) || range.getFormulas().some(row => row.some(Boolean))) {
+      throw new Error('La fila a retirar cambio antes de escribir.');
+    }
+  });
+  plan.cambios.forEach(change => {
+    // Escribir solo columnas contiguas que cambian.
+    let group = [];
+    const flush = () => {
+      if (group.length) plan.sheet.getRange(change.row, group[0] + 1, 1, group.length)
+        .setValues([group.map(i => change.after[i])]);
+      group = [];
+    };
+    change.indices.forEach(i => {
+      if (group.length && i !== group[group.length - 1] + 1) flush();
+      group.push(i);
+    });
+    flush();
+  });
+  if (plan.inserts.length) escribirFilas_(plan.sheet, plan.inserts);
+  if (plan.eliminar.count) ejecutarEliminacionFilasQTAS_(plan.eliminar);
+  return { inserted: plan.inserts.length, updated: plan.cambios.length, stale: plan.eliminar.count };
+}
+
 function reemplazarObjetos_(sheet, headers, objects) {
   if (!sheet || !headers || !headers.length) return;
 
