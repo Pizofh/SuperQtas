@@ -1675,7 +1675,7 @@ export const SCENARIOS = [
       });
       ctx.assert(edicionCompra.ok && ctx.num(edicionCompra.compraId) === ctx.num(compra.compraId),
         'La edicion de compra debe conservar el ID.');
-      ctx.assert(edicionCompra.backupId, 'La compra editada debe guardar un backup verificado.');
+      ctx.assert(!edicionCompra.backupId, 'La edicion estructural no debe generar un backup del libro.');
       const postCompra = await ctx.call('procesarColaPostCompraQTAS');
       ctx.assert(postCompra.ok && (postCompra.results || []).some(row => row.completed),
         'La compra editada debe completar el postproceso.');
@@ -1705,7 +1705,7 @@ export const SCENARIOS = [
       });
       ctx.assert(edicionVenta.ok && ctx.num(edicionVenta.ventaId) === ctx.num(venta.ventaId),
         'La edicion de venta debe conservar el ID.');
-      ctx.assert(edicionVenta.backupId, 'La venta editada debe guardar un backup verificado.');
+      ctx.assert(!edicionVenta.backupId, 'La edicion estructural no debe generar un backup del libro.');
       const postVenta = await ctx.call('procesarColaPostVentaQTAS');
       ctx.assert(postVenta.ok && (postVenta.results || []).some(row => row.completed),
         'La venta editada debe completar el postproceso.');
