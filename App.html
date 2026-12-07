@@ -4096,7 +4096,8 @@
             limpiarFormularioCompra();
             document.getElementById('guardarCompraBtn').innerText = 'Guardar compra';
             document.getElementById('cancelarEdicionCompraBtn').classList.add('hidden');
-            document.getElementById('estadoCompra').innerText = 'Compra C' + resp.compraId + ' actualizada.';
+            document.getElementById('estadoCompra').innerText = 'Compra C' + resp.compraId + ' actualizada.' +
+              (resp.ajustePendiente ? ' Aportes conservados. ' + mensajeDiferenciaCuadreCompra_(resp.diferenciaPendiente) : '');
             if (guardarButton) guardarButton.disabled = false;
             registrarRendimientoOperacion_('editarCompraQTAS', resp.performance);
             if (resp.selective && resp.compraReciente) {
@@ -4196,6 +4197,12 @@
       }).getCuadresComprasPendientesQTAS();
     }
 
+    function mensajeDiferenciaCuadreCompra_(value) {
+      const diferencia = redondearNumero_(numero_(value));
+      if (Math.abs(diferencia) <= 0.009) return 'Revisar distribucion de aportes.';
+      return (diferencia > 0 ? 'Faltan ' : 'Sobran ') + moneda_(Math.abs(diferencia)) + ' por cuadrar.';
+    }
+
     function renderCuadresCompras_() {
       const html = cuadresComprasPendientes.map(row => {
         const id = Number(row.compraId);
@@ -4203,6 +4210,7 @@
         return '<div class="list-item"><strong>C' + id + ' - ' + escapeHtml(row.proveedor || '') +
           '</strong><div>' + escapeHtml(row.fechaCompra || '') + ' | ' + escapeHtml(moneda_(row.totalCompra || 0)) +
           '</div><div class="helper">' + escapeHtml(row.itemsResumen || '') +
+          (row.ajustePendiente ? ' | Ajuste de aportes pendiente' : '') +
           '</div><button class="btn ghost" type="button" onclick="abrirCuadreCompraDesdeLista_(' + id + ')">Cuadrar fondos</button></div>';
       }).join('');
       ['cuadresComprasLista', 'cuadresComprasHistorial'].forEach(id => {
@@ -4230,6 +4238,8 @@
             escapeHtml(compraCuadreFondosSeleccionada.itemsResumen || ''),
             `Total: <strong>${escapeHtml(moneda_(compraCuadreFondosSeleccionada.totalCompra || 0))}</strong>`,
             `Medio: ${escapeHtml(compraCuadreFondosSeleccionada.medioPago || 'Sin medio')}`,
+            Math.abs(numero_(compraCuadreFondosSeleccionada.diferenciaPendiente)) > 0.009
+              ? escapeHtml(mensajeDiferenciaCuadreCompra_(compraCuadreFondosSeleccionada.diferenciaPendiente)) : '',
             compraCuadreFondosSeleccionada.comentarioCompra
               ? `Nota: ${escapeHtml(compraCuadreFondosSeleccionada.comentarioCompra)}`
               : ''
@@ -4279,7 +4289,7 @@
       boton.disabled = !valido;
       document.getElementById('estadoCuadreCompra').innerText = valido
         ? `Aportes completos: ${moneda_(totalAportes)}. La parte de Caja usa su regla historica.`
-        : `Faltan o sobran ${moneda_(Math.abs(diferencia))}. Debe sumar ${moneda_(totalCompra)}.`;
+        : mensajeDiferenciaCuadreCompra_(diferencia) + ` Debe sumar ${moneda_(totalCompra)}.`;
     }
 
     function guardarCuadreFondosCompra() {
