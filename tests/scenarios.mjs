@@ -1872,6 +1872,53 @@ export const SCENARIOS = [
       }
       const historial = await ctx.call('getPanelesHistorialQTAS');
       ctx.assert(historial.cuadresComprasPendientes.some(row => ctx.num(row.compraId) === ctx.num(compra.compraId)), 'El historial consolidado debe incluir la compra.');
+      // Reusar las mismas compras y su cuadre manual: no se requiere otro reset.
+      const editorAjuste = await ctx.call('obtenerCompraParaEdicionQTAS', { compraId: compra.compraId });
+      const ajuste = await ctx.call('editarCompraQTAS', {
+        ...editorAjuste, pendienteCuadre: false,
+        lineas: editorAjuste.lineas.map(row => ({ ...row, costoTotalLinea: 4000 }))
+      });
+      ctx.assert(ajuste.ok && ajuste.ajustePendiente && ajuste.pendienteCuadre,
+        'Una correccion de importe debe reabrir el cuadre aunque el checkbox este desmarcado.');
+      ctx.equal(ctx.num(ajuste.diferenciaPendiente), 1000, 'Debe quedar una diferencia de 1000.');
+      const [resumenAjuste, pendientesAjuste, fondosAjuste] = await ctx.batch([
+        batchStep('getResumenCompraParaCuadreFondosQTAS', { compraId: compra.compraId }),
+        batchStep('getCuadresComprasPendientesQTAS'),
+        batchStep('testSnapshotQTAS', { sheetNames: ['Compra_Origenes_Fondos','Compras_Cuadre','Compras','Compra_Detalle'],
+          includeDashboard: false, includeCompras: false, includeConfig: false })
+      ]);
+      ctx.equal(ctx.num(resumenAjuste.aportes.Caja), 1000, 'Conservar aporte de Caja.');
+      ctx.equal(ctx.num(resumenAjuste.aportes.Mush), 2000, 'Conservar aporte de Mush.');
+      ctx.equal(ctx.num(resumenAjuste.diferenciaPendiente), 1000, 'Mostrar diferencia en el resumen.');
+      ctx.assert(pendientesAjuste.some(row => ctx.num(row.compraId) === ctx.num(compra.compraId) && row.ajustePendiente),
+        'El listado debe distinguir los ajustes.');
+      ctx.equal(JSON.stringify(ctx.sheetRows(fondosAjuste,'Compra_Origenes_Fondos')),
+        JSON.stringify(ctx.sheetRows(final,'Compra_Origenes_Fondos')), 'La correccion no debe redistribuir ningun aporte.');
+      const compraCorregida = ctx.findRow(fondosAjuste,'Compras',row => ctx.num(row.Compra_ID) === ctx.num(compra.compraId));
+      ctx.equal(ctx.num(compraCorregida.Total_Compra),4000,'Importe corregido.');
+      await ctx.expectError('cuadrarFondosCompraQTAS', [{ compraId: compra.compraId,
+        aportes: { Caja: 1000, Steve: 0, Majo: 0, Mush: 2000 } }], 'Los aportes deben sumar');
+      const regularizada = await ctx.call('cuadrarFondosCompraQTAS', {
+        compraId: compra.compraId, aportes: { Caja: 1000, Steve: 1000, Majo: 0, Mush: 2000 },
+        comentarioCuadre: 'Ajuste de importe QA'
+      });
+      ctx.equal(ctx.num(regularizada.diferenciaRegularizada), 1000, 'Regularizar exclusivamente la diferencia autorizada.');
+      ctx.equal(ctx.num(regularizada.totalGeneralDespues)-ctx.num(regularizada.totalGeneralAntes),1000,'No alterar fondos ajenos.');
+      const [pendientesFinales, fondosFinales] = await ctx.batch([
+        batchStep('getCuadresComprasPendientesQTAS'),
+        batchStep('testSnapshotQTAS', { sheetNames: ['Compra_Origenes_Fondos','Compras_Cuadre'],
+          includeDashboard: false, includeCompras: false, includeConfig: false })
+      ]);
+      ctx.equal(pendientesFinales.length,0,'El ajuste resuelto desaparece de pendientes.');
+      ctx.equal(JSON.stringify(ajenas(fondosFinales)),JSON.stringify(ajenas(final)),'Conservar asignaciones de la compra vecina.');
+      const aportesFinales = ctx.sheetRows(fondosFinales,'Compra_Origenes_Fondos')
+        .filter(row => ctx.num(row.Compra_ID) === ctx.num(compra.compraId));
+      ctx.equal(aportesFinales.reduce((sum,row)=>sum+ctx.num(row.Monto_Asignado),0),4000,'Fondos finales coinciden con importe corregido.');
+      // Drenar el trabajo de la compra antes de que el siguiente escenario haga reset.
+      if (ajuste.postProceso?.queued) {
+        const worker = await ctx.call('procesarColaPostCompraQTAS');
+        ctx.assert(worker.ok, 'El worker de compra debe responder correctamente.');
+      }
     }
   }
 ];
