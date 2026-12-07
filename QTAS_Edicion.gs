@@ -124,9 +124,10 @@ function editarCompraCompletaQTAS_(payload) {
     const ahora = new Date();
     const fechaBase = resolverFechaOperacion_(payload.fechaCompra, ahora);
     const fechaCompra = combinarFechaYHora_(fechaBase, original.Fecha_Compra || ahora);
-    const productos = construirIndiceProductosCompraQTAS_(leerProductosActivosCompraQTAS_(ss));
+    const productosActivos = leerProductosActivosCompraQTAS_(ss);
+    const productos = construirIndiceProductosCompraQTAS_(productosActivos);
     const catalogo = construirIndiceItemsSugeridosCompraQTAS_(
-      construirItemsSugeridosComprasQTAS_(leerProductosActivosCompraQTAS_(ss),
+      construirItemsSugeridosComprasQTAS_(productosActivos,
         listarCostosVigentesQTAS_(), { ss: ss })
     );
     const nuevas = payload.lineas.map((linea, index) => prepararLineaCompraQTAS_({
@@ -154,7 +155,7 @@ function editarCompraCompletaQTAS_(payload) {
     reemplazarFilasOperacionEdicionQTAS_(origenSheet, prevOrigen, origenes.rows);
     reconstruirCostosReferenciaDesdeFuentesQTAS_({ ss: ss });
     const postProceso = encolarPostProcesoCompraQTAS_({
-      spreadsheetId: ss.getId(), compraId: compraId, programar: true
+      spreadsheetId: ss.getId(), compraId: compraId, programar: true, forzarCostos: true
     });
     const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, false);
     limpiarCachesEjecucionQTAS_();
@@ -275,34 +276,58 @@ function editarVentaCompletaQTAS_(payload) {
     );
     const priceCache = cargarPreciosReferenciaEnMemoria_();
     const distributionCache = cargarReglasDistribucionEnMemoria_();
-    const regla = obtenerSnapshotDistribucionDesdeCache_(distributionCache, fechaVenta);
+    const mismaFecha = fechaInput_(original.Fecha_Venta) === fechaInput_(fechaVenta);
+    const regla = mismaFecha ? { reglaId: original.Regla_Distribucion_Venta_ID, steve: original.Steve_Pct_Venta,
+      majo: original.Majo_Pct_Venta, mush: original.Mush_Pct_Venta }
+      : obtenerSnapshotDistribucionDesdeCache_(distributionCache, fechaVenta);
     const preparadas = payload.lineas.map((linea, index) => prepararLineaVentaQTAS_({
       linea: linea, index: index, ventaId: ventaId, fechaVenta: fechaVenta,
       clienteId: cliente.clienteId, clienteNombre: cliente.nombre,
       priceCache: priceCache, creadoEn: ahora
     }));
-    const nuevos = preparadas.map(row => row.row);
+    const nuevos = preparadas.map((item, index) => {
+      const row = item.row;
+      const anterior = anteriores[index];
+      if (mismaFecha && anterior && texto_(anterior.Detalle_ID) === texto_(row.Detalle_ID) &&
+          texto_(anterior.Producto_Estandar) === texto_(row.Producto_Estandar) && texto_(anterior.Unidad) === texto_(row.Unidad)) {
+        row.Precio_Lista = anterior.Precio_Lista;
+      }
+      return row;
+    });
+    if (pagosPreparadosInput.some(pago => numero_(pago.monto) <= 0)) throw new Error('Los pagos existentes deben conservar un monto positivo.');
+    const mediosActivos = leerMediosPagoConfiguradosQTAS_();
+    pagosPreparadosInput.forEach((pago, index) => {
+      pago.medio = medioPagoValidoEdicionQTAS_(pago.medio, pagosAnteriores[index].Medio_Pago, mediosActivos);
+    });
     const pagados = prepararPagosVentaQTAS_({
       ventaId: ventaId, nombre: cliente.nombre, pagos: pagosPreparadosInput,
       fechaPagoDefault: fechaVenta, distributionCache: distributionCache, creadoEn: ahora
     });
     const pagosNuevos = pagados.rows.map((row, index) => Object.assign({}, row, {
       Pago_ID: texto_(pagosAnteriores[index].Pago_ID),
-      Fecha_Pago: pagosAnteriores[index].Fecha_Pago
+      Fecha_Pago: pagosAnteriores[index].Fecha_Pago,
+      Regla_Distribucion_Pago_ID: pagosAnteriores[index].Regla_Distribucion_Pago_ID,
+      Steve_Pct_Pago: pagosAnteriores[index].Steve_Pct_Pago,
+      Majo_Pct_Pago: pagosAnteriores[index].Majo_Pct_Pago,
+      Mush_Pct_Pago: pagosAnteriores[index].Mush_Pct_Pago
     }));
     const total = redondear_(sumar_(preparadas.map(row => row.subtotalNeto)));
     if (pagados.totalPagado > total + 0.009) throw new Error('Los pagos exceden el nuevo total.');
-    const producciones = leerObjetos_(ss.getSheetByName(QTAS.sheets.producciones))
-      .filter(row => {
-        const match = /^Produccion automatica por venta V([0-9, ]+)(?: \||$)/.exec(texto_(row.Comentario_Produccion));
-        return match && match[1].split(',').map(texto_).includes(String(ventaId));
+    const stockHaCambiado = fechaInput_(original.Fecha_Venta) !== fechaInput_(fechaVenta) ||
+      anteriores.length !== nuevos.length || anteriores.some((row, index) =>
+        texto_(row.Detalle_ID) !== texto_(nuevos[index].Detalle_ID) ||
+        texto_(row.Producto_Estandar) !== texto_(nuevos[index].Producto_Estandar) ||
+        texto_(row.Unidad) !== texto_(nuevos[index].Unidad) ||
+        Math.abs(numero_(row.Cantidad) - numero_(nuevos[index].Cantidad)) > 0.0001
+      );
+    const tieneProduccion = stockHaCambiado && leerObjetos_(ss.getSheetByName(QTAS.sheets.producciones))
+      .some(row => {
+        const prefix = 'Produccion automatica por venta V';
+        const origen = texto_(row.Comentario_Produccion).split(' | ')[0];
+        if (origen.indexOf(prefix) !== 0 || esRegistroAnulado_(row.Estado_Registro)) return false;
+        return origen.slice(prefix.length).split(',').map(texto_).includes(String(ventaId));
       });
-    const stockHaCambiado = anteriores.length !== nuevos.length || anteriores.some((row, index) =>
-      texto_(row.Producto_Estandar) !== texto_(nuevos[index].Producto_Estandar) ||
-      texto_(row.Unidad) !== texto_(nuevos[index].Unidad) ||
-      Math.abs(numero_(row.Cantidad) - numero_(nuevos[index].Cantidad)) > 0.0001
-    );
-    if (producciones.length && stockHaCambiado) {
+    if (tieneProduccion) {
       throw new Error('Esta venta genero produccion automatica. No se puede cambiar productos o cantidades sin reconciliar producciones.');
     }
     const actualizada = Object.assign({}, original, {
@@ -317,7 +342,7 @@ function editarVentaCompletaQTAS_(payload) {
     });
     if (payload.pendienteCuadre === true) obtenerHojaVentasEnvioQTAS_(ss, { create: true, validate: true });
     leerCuadreVentaFormularioQTAS_(ss, ventaId);
-    eliminarMovimientosInventarioPorFuentesQTAS_({
+    if (stockHaCambiado) eliminarMovimientosInventarioPorFuentesQTAS_({
       ss: ss, ventaId: ventaId,
       detalleIds: anteriores.map(row => texto_(row.Detalle_ID))
     });
@@ -326,7 +351,9 @@ function editarVentaCompletaQTAS_(payload) {
     reemplazarFilasOperacionEdicionQTAS_(pagosSheet, pagosAnteriores, pagosNuevos);
     const costoRef = resolverHojaCanonicaOperativaQTAS_(ss, QTAS.sheets.ventaDetalleCostosCalculado);
     if (costoRef.ok) {
-      const costos = leerObjetosConMeta_(costoRef.sheet).filter(row => numero_(row.Venta_ID) === ventaId);
+      const idsNuevos = new Set(nuevos.map(row => texto_(row.Detalle_ID)));
+      const costos = leerObjetosPorIdNumericoQTAS_(costoRef.sheet, 'Venta_ID', ventaId)
+        .filter(row => !idsNuevos.has(texto_(row.Detalle_ID)));
       if (costos.length) {
         ejecutarEliminacionFilasQTAS_(
           planificarEliminacionFilasQTAS_(costoRef.sheet, costoRef.headers, costos)
@@ -335,7 +362,7 @@ function editarVentaCompletaQTAS_(payload) {
     }
     sincronizarDistribucionVentaQTAS_(ventaId);
     const postProceso = encolarPostProcesoVentaQTAS_({
-      spreadsheetId: ss.getId(), ventaId: ventaId, programar: true
+      spreadsheetId: ss.getId(), ventaId: ventaId, programar: true, soloCostos: !stockHaCambiado
     });
     const pendienteCuadre = guardarPendienteCuadreVentaFormularioQTAS_(ss, ventaId, payload.pendienteCuadre);
     limpiarCachesEjecucionQTAS_();
@@ -434,6 +461,7 @@ function aplicarCambiosCeldasEdicionQTAS_(plan) {
 }
 
 function medioPagoValidoEdicionQTAS_(medio, anterior, activos) {
+  if (texto_(medio) && texto_(medio) === texto_(anterior)) return texto_(anterior);
   const value = normalizarMedioPagoQTAS_(medio);
   if (!value || (value !== texto_(anterior) && !activos.some(row =>
     row.activo && normalizarClaveTexto_(row.medioPago) === normalizarClaveTexto_(value)))) {
