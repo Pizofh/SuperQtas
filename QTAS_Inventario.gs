@@ -715,7 +715,7 @@ function sincronizarInventarioDesdeCompraQTAS_(context) {
     return resultadoInventarioEnPausaQTAS_();
   }
 
-  asegurarControlesInventarioBaseQTAS_((settings.lineas || []).map(linea => ({
+  const controles = asegurarControlesInventarioBaseQTAS_((settings.lineas || []).map(linea => ({
     tipoItem: linea.Tipo_Item,
     item: linea.Item,
     unidad: linea.Unidad
@@ -731,8 +731,9 @@ function sincronizarInventarioDesdeCompraQTAS_(context) {
     };
   }
 
-  const controlsIndex = construirIndiceControlesInventarioQTAS_(listarControlesInventarioQTAS_(ss));
-  const detallesConMovimiento = leerObjetos_(movimientosRef.sheet)
+  const controlsIndex = construirIndiceControlesInventarioQTAS_(controles);
+  const ledger = leerObjetos_(movimientosRef.sheet);
+  const detallesConMovimiento = ledger
     .filter(row => normalizarClaveTexto_(row.Fuente_Tipo) === normalizarClaveTexto_('Compra'))
     .reduce((index, row) => {
       const detalleId = texto_(row.Detalle_ID) || texto_(row.Fuente_ID);
@@ -753,7 +754,11 @@ function sincronizarInventarioDesdeCompraQTAS_(context) {
 
   if (movimientos.length) {
     appendMovimientosInventarioQTAS_(movimientosRef.sheet, movimientosRef.headers, movimientos);
-    reconstruirSnapshotInventarioQTAS_({ ss: ss });
+  }
+  // Recomputar desde el ledger ya leido, no sumar sobre un snapshot posiblemente
+  // incompleto. En un reintento se repara aun cuando el append ya se ejecuto.
+  if (movimientos.length || (settings.lineas || []).some(row => detallesConMovimiento[texto_(row.Compra_Detalle_ID)])) {
+    reconstruirSnapshotInventarioQTAS_({ ss: ss, movimientos: ledger.concat(movimientos), controles: controles });
   }
 
   return {
@@ -785,7 +790,8 @@ function sincronizarInventarioDesdeVentaQTAS_(context) {
     };
   }
 
-  const detalleIdsConMovimiento = leerObjetos_(movimientosRef.sheet)
+  const ledger = leerObjetos_(movimientosRef.sheet);
+  const detalleIdsConMovimiento = ledger
     .filter(row => normalizarClaveTexto_(row.Fuente_Tipo) === normalizarClaveTexto_('Venta'))
     .reduce((index, row) => {
       const detalleId = texto_(row.Detalle_ID) || texto_(row.Fuente_ID);
@@ -795,10 +801,14 @@ function sincronizarInventarioDesdeVentaQTAS_(context) {
   const detallePendiente = (settings.detalleRows || []).filter(row =>
     texto_(row.Detalle_ID) && !detalleIdsConMovimiento[texto_(row.Detalle_ID)]
   );
-  const autoproduccion = registrarProduccionesAutomaticasDesdeVentaQTAS_({
+  const yaRegistrados = (settings.detalleRows || []).some(row => detalleIdsConMovimiento[texto_(row.Detalle_ID)]);
+  // Si un intento anterior alcanzo a escribir el ledger, recuperar el snapshot
+  // antes de consultar stock para autoproduccion y calcas.
+  if (yaRegistrados) reconstruirSnapshotInventarioQTAS_({ ss: ss, movimientos: ledger });
+  const autoproduccion = detallePendiente.length ? registrarProduccionesAutomaticasDesdeVentaQTAS_({
     ss: ss,
     detalleRows: detallePendiente
-  });
+  }) : { ok: true, producciones: [], faltantesFabricados: 0, desdeMaster: 0, desdeReceta: 0 };
   if (!autoproduccion.ok) {
     return {
       ok: false,
@@ -809,14 +819,16 @@ function sincronizarInventarioDesdeVentaQTAS_(context) {
       autoproduccion: autoproduccion
     };
   }
-  const movimientos = construirMovimientosInventarioVentaLoteQTAS_(detallePendiente, {
+  const movimientos = detallePendiente.length ? construirMovimientosInventarioVentaLoteQTAS_(detallePendiente, {
     ss: ss,
     limitarCalcas: true
-  });
+  }) : [];
 
   if (movimientos.length) {
     appendMovimientosInventarioQTAS_(movimientosRef.sheet, movimientosRef.headers, movimientos);
-    reconstruirSnapshotInventarioQTAS_({ ss: ss });
+    // Una autoproduccion puede haber agregado movimientos al ledger.
+    if (autoproduccion.producciones.length) reconstruirSnapshotInventarioQTAS_({ ss: ss });
+    else reconstruirSnapshotInventarioQTAS_({ ss: ss, movimientos: ledger.concat(movimientos) });
   }
 
   return {
@@ -1215,14 +1227,38 @@ function reconstruirSnapshotInventarioQTAS_(payload) {
   const snapshotRef = resolverHojaCanonicaOperativaQTAS_(ss, QTAS.sheets.inventarioSnapshot);
   if (!snapshotRef.ok) return [];
 
-  const controles = listarControlesInventarioQTAS_(ss);
+  const controles = settings.controles || listarControlesInventarioQTAS_(ss);
   const controlsIndex = construirIndiceControlesInventarioQTAS_(controles);
   const movimientos = settings.movimientos || leerObjetos_(ss.getSheetByName(QTAS.sheets.inventarioMovimientos));
   const rows = construirSnapshotInventarioQTAS_(movimientos, controlsIndex);
 
-  sobrescribirObjetosHojaQTAS_(snapshotRef.sheet, snapshotRef.headers, rows);
+  escribirSnapshotInventarioDiferencialQTAS_(snapshotRef.sheet, snapshotRef.headers, rows);
   invalidarCacheDocumentoQTAS_(QTAS_INVENTARIO_DASHBOARD_CACHE_NAMESPACE);
   return rows;
+}
+
+// Solo para la vista derivada de inventario, nunca para el ledger. No borrar
+// el cuerpo antes de escribir. Mantener el mismo orden que la reconstruccion.
+function escribirSnapshotInventarioDiferencialQTAS_(sheet, headers, rows) {
+  const before = leerObjetosConMeta_(sheet);
+  const after = rows.map(row => filaDesdeHeaders_(headers, row));
+  const previousByRow = new Map(before.map(row => [row.__rowNumber, filaDesdeHeaders_(headers, row)]));
+  let start = 0;
+  let pending = [];
+  const flush = () => {
+    if (pending.length) escribirFilasDesdeFilaQTAS_(sheet, start, pending);
+    pending = [];
+  };
+  after.forEach((row, index) => {
+    const rowNumber = index + 2;
+    if (JSON.stringify(previousByRow.get(rowNumber)) === JSON.stringify(row)) { flush(); return; }
+    if (!pending.length) start = rowNumber;
+    pending.push(row);
+  });
+  flush();
+  // Retirar exclusivamente filas sobrantes de la vista derivada.
+  const stale = sheet.getLastRow() - (after.length + 1);
+  if (stale > 0) sheet.getRange(after.length + 2, 1, stale, headers.length).clearContent();
 }
 
 function actualizarSnapshotInventarioIncrementalQTAS_(payload) {
