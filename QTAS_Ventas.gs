@@ -33,9 +33,6 @@ function registrarVentaQTAS(payload) {
       let detalleSheet;
       let pagosSheet;
       let distribucionSheet;
-      let ventasNextRow;
-      let detalleNextRow;
-      let distribucionNextRow;
       let ventaHeaders;
       let detalleHeaders;
       let pagoHeaders;
@@ -56,9 +53,6 @@ function registrarVentaQTAS(payload) {
         ventasSheet = sheets[QTAS.sheets.ventas];
         detalleSheet = sheets[QTAS.sheets.detalle];
         distribucionSheet = sheets[QTAS.sheets.distribucionIngresos];
-        ventasNextRow = ventasSheet.getLastRow() + 1;
-        detalleNextRow = detalleSheet.getLastRow() + 1;
-        distribucionNextRow = distribucionSheet.getLastRow() + 1;
         ventaHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.ventas] : getHeaders_(ventasSheet);
         detalleHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.detalle] : getHeaders_(detalleSheet);
         distribucionHeaders = usarHeadersEstaticos
@@ -142,26 +136,6 @@ function registrarVentaQTAS(payload) {
       const saldo = redondear_(Math.max(totalVenta - pagosPreparados.totalPagado, 0));
       const estadoPago = obtenerEstadoPago_(totalVenta, pagosPreparados.totalPagado, QTAS.status.registro.activo);
       const productosResumen = resumenProductos_(payload.lineas);
-      const ventaRow = filaDesdeHeaders_(ventaHeaders, {
-        Venta_ID: ventaId,
-        Fecha_Venta: fechaVenta,
-        Cliente_ID: cliente.clienteId,
-        Nombre: cliente.nombre,
-        Productos_Resumen: productosResumen,
-        Comentario_Venta: comentarioVenta,
-        Total_Venta: totalVenta,
-        Total_Pagado: pagosPreparados.totalPagado,
-        Saldo: saldo,
-        Estado_Pago: estadoPago,
-        Regla_Distribucion_Venta_ID: snapshotDistribucionVenta.reglaId,
-        Steve_Pct_Venta: snapshotDistribucionVenta.steve,
-        Majo_Pct_Venta: snapshotDistribucionVenta.majo,
-        Mush_Pct_Venta: snapshotDistribucionVenta.mush,
-        Estado_Registro: QTAS.status.registro.activo
-      });
-      const detalleRows = lineasPreparadas.map(item => filaDesdeHeaders_(detalleHeaders, item.row));
-      const pagoRows = pagosPreparados.rows.map(row => filaDesdeHeaders_(pagoHeaders, row));
-
       const ventaObj = {
         Venta_ID: ventaId,
         Fecha_Venta: fechaVenta,
@@ -180,28 +154,21 @@ function registrarVentaQTAS(payload) {
         Estado_Registro: QTAS.status.registro.activo
       };
 
-      medirBloqueRendimientoQTAS_(performance, 'escribirVentas', () => {
-        escribirFilasDesdeFilaQTAS_(ventasSheet, ventasNextRow, [ventaRow]);
-      });
-      medirBloqueRendimientoQTAS_(performance, 'escribirDetalle', () => {
-        escribirFilasDesdeFilaQTAS_(detalleSheet, detalleNextRow, detalleRows);
-      });
-
-      if (pagosPreparados.rows.length) {
-        medirBloqueRendimientoQTAS_(performance, 'escribirPagos', () => {
-          escribirFilasDesdeFilaQTAS_(pagosSheet, pagosNextRow, pagoRows);
-        });
-      }
-
-      medirBloqueRendimientoQTAS_(performance, 'registrarDistribucion', () => {
-        registrarDistribucionVentaNuevaQTAS_(ventaObj, pagosPreparados.rows, {
-          distribucionSheet: distribucionSheet,
-          distribucionHeaders: distribucionHeaders,
-          startRow: distribucionNextRow
-        });
-      });
-
       const detalleVenta = lineasPreparadas.map(item => item.row);
+      const distribucionRows = [construirFilaDistribucionVentaQTAS_(ventaObj)]
+        .concat(pagosPreparados.rows.map(row => construirFilaDistribucionPagoQTAS_(row, ventaObj)));
+      const planes = medirBloqueRendimientoQTAS_(performance, 'planRegistroVenta', () => {
+        const result = [
+          planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders, [], [ventaObj], 'Venta_ID'),
+          planificarSincronizacionPorIdQTAS_(detalleSheet, detalleHeaders, [], detalleVenta, 'Detalle_ID'),
+          planificarSincronizacionPorIdQTAS_(distribucionSheet, distribucionHeaders, [], distribucionRows, 'Distribucion_ID')
+        ];
+        if (pagosPreparados.rows.length) result.push(
+          planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders, [], pagosPreparados.rows, 'Pago_ID'));
+        return result;
+      });
+      medirBloqueRendimientoQTAS_(performance, 'escribirRegistroVenta', () => ejecutarPlanesReversiblesQTAS_(planes));
+
       let analiticaCostos = null;
       let inventario = null;
       let postProceso = null;
