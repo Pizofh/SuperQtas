@@ -1939,9 +1939,22 @@
 
     function cargarPaneles() {
       const requestId = ++cargaVentasRecientesId;
-      cargarPanelesOperativos_(requestId);
-      cargarVentasRecientes_(requestId);
-      cargarCuadresPendientes_(requestId);
+      google.script.run
+        .withSuccessHandler(data => {
+          if (requestId !== cargaVentasRecientesId) return;
+          aplicarDashboardVentas_(data);
+          cuadresPendientes = normalizarCuadresPendientesLocales_(data.cuadresPendientes || []);
+          renderCuadresPendientes();
+        })
+        .withFailureHandler(err => {
+          if (requestId !== cargaVentasRecientesId) return;
+          // Conservar la posibilidad de cargar los paneles por separado.
+          console.warn('No se pudo cargar el historial consolidado.', err);
+          cargarPanelesOperativos_(requestId);
+          cargarVentasRecientes_(requestId);
+          cargarCuadresPendientes_(requestId);
+        })
+        .getPanelesHistorialQTAS();
     }
 
     function cargarPanelesOperativos_(requestId) {
@@ -2368,6 +2381,10 @@
         return 'Esta accion no esta disponible en este entorno.';
       }
 
+      if (/permission denied|access denied|not have permission|not authorized|authorization is required|permisos|autorizaci[oó]n/i.test(raw)) {
+        return 'No tienes permisos suficientes para esta accion. Revisa las autorizaciones de Apps Script con el administrador.';
+      }
+
       if (/Script function not found|TypeError|ReferenceError|SyntaxError|Exception:/i.test(raw)) {
         return fallback || 'No se pudo completar la accion. Intenta de nuevo.';
       }
@@ -2376,6 +2393,7 @@
     }
 
     function construirMensajeEstadoError_(label, err, fallback) {
+      console.warn('[QTAS] ' + label, err);
       return `${label}: ${resolverMensajeErrorUsuario_(err, fallback)}`;
     }
 
@@ -2978,6 +2996,7 @@
             document.getElementById('estadoHistorial').innerText = 'Venta V' + resp.ventaId + ' actualizada.';
             registrarRendimientoOperacion_('editarVentaQTAS', resp.performance);
             if (!resp.selective) cargarPaneles();
+            else if (resp.cambiosCeldas && resp.mediosCambiados) cargarCuadresPendientes_(cargaVentasRecientesId);
             if (resp.postProceso && resp.postProceso.queued) solicitarProcesamientoPostVenta_();
             return;
           }
