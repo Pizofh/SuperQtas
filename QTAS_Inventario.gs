@@ -1237,28 +1237,12 @@ function reconstruirSnapshotInventarioQTAS_(payload) {
   return rows;
 }
 
-// Solo para la vista derivada de inventario, nunca para el ledger. No borrar
-// el cuerpo antes de escribir. Mantener el mismo orden que la reconstruccion.
+// Mantener la posicion fisica de cada referencia. El dashboard ordena
+// sus resultados al leerlos; no es necesario reordenar la hoja.
 function escribirSnapshotInventarioDiferencialQTAS_(sheet, headers, rows) {
-  const before = leerObjetosConMeta_(sheet);
-  const after = rows.map(row => filaDesdeHeaders_(headers, row));
-  const previousByRow = new Map(before.map(row => [row.__rowNumber, filaDesdeHeaders_(headers, row)]));
-  let start = 0;
-  let pending = [];
-  const flush = () => {
-    if (pending.length) escribirFilasDesdeFilaQTAS_(sheet, start, pending);
-    pending = [];
-  };
-  after.forEach((row, index) => {
-    const rowNumber = index + 2;
-    if (JSON.stringify(previousByRow.get(rowNumber)) === JSON.stringify(row)) { flush(); return; }
-    if (!pending.length) start = rowNumber;
-    pending.push(row);
-  });
-  flush();
-  // Retirar exclusivamente filas sobrantes de la vista derivada.
-  const stale = sheet.getLastRow() - (after.length + 1);
-  if (stale > 0) sheet.getRange(after.length + 2, 1, stale, headers.length).clearContent();
+  const anteriores = leerObjetosConMeta_(sheet);
+  return ejecutarSincronizacionPorIdQTAS_(planificarSincronizacionPorIdQTAS_(
+    sheet, headers, anteriores, rows, ['Tipo_Item', 'Item', 'Unidad']));
 }
 
 function actualizarSnapshotInventarioIncrementalQTAS_(payload) {
@@ -1341,7 +1325,7 @@ function actualizarSnapshotInventarioIncrementalQTAS_(payload) {
     return texto_(a.Item).localeCompare(texto_(b.Item));
   });
 
-  sobrescribirObjetosHojaQTAS_(snapshotRef.sheet, snapshotRef.headers, rows);
+  escribirSnapshotInventarioDiferencialQTAS_(snapshotRef.sheet, snapshotRef.headers, rows);
   invalidarCacheDocumentoQTAS_(QTAS_INVENTARIO_DASHBOARD_CACHE_NAMESPACE);
   return rows;
 }
