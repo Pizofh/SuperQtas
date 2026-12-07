@@ -19,6 +19,19 @@ function sincronizarDistribucionVentaQTAS_(ventaId) {
   const reglasCache = necesitaReglas ? cargarReglasDistribucionEnMemoria_() : [];
   const venta = completarSnapshotDistribucionVentaFilaQTAS_(ventaOriginal, reglasCache);
   const pagos = pagosOriginales.map(row => completarSnapshotDistribucionPagoFilaQTAS_(row, reglasCache));
+  const distribucion = planDistribucionVentaQTAS_(distribucionSheet, distribucionHeaders, venta, pagos);
+  const planes = [];
+  if (venta.__needsSave) planes.push(planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders,
+    [ventaOriginal], [venta], 'Venta_ID'));
+  if (pagos.some(row => row.__needsSave)) planes.push(planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders,
+    pagosOriginales, pagos, 'Pago_ID'));
+  planes.push(distribucion.plan);
+  ejecutarPlanesReversiblesQTAS_(planes);
+  return { ok: true, filas: distribucion.filas, pagos: pagos.length };
+}
+
+function planDistribucionVentaQTAS_(distribucionSheet, distribucionHeaders, venta, pagos) {
+  const ventaIdNumero = numero_(venta.Venta_ID);
   const filasObjetivo = [construirFilaDistribucionVentaQTAS_(venta)]
     .concat(pagos.map(pago => construirFilaDistribucionPagoQTAS_(pago, venta)));
   const existentes = leerObjetosPorIdNumericoQTAS_(distribucionSheet, 'Venta_ID', ventaIdNumero);
@@ -30,15 +43,8 @@ function sincronizarDistribucionVentaQTAS_(ventaId) {
       Monto_Base: 0, Steve_Valor: 0, Majo_Valor: 0, Mush_Valor: 0,
       Estado_Registro: QTAS.status.registro.anulado
     }));
-  const planes = [];
-  if (venta.__needsSave) planes.push(planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders,
-    [ventaOriginal], [venta], 'Venta_ID'));
-  if (pagos.some(row => row.__needsSave)) planes.push(planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders,
-    pagosOriginales, pagos, 'Pago_ID'));
-  planes.push(planificarSincronizacionPorIdQTAS_(distribucionSheet, distribucionHeaders,
-    existentes, filasObjetivo.concat(anuladas), 'Distribucion_ID'));
-  planes.forEach(ejecutarSincronizacionPorIdQTAS_);
-  return { ok: true, filas: filasObjetivo.length, pagos: pagos.length };
+  return { filas: filasObjetivo.length, plan: planificarSincronizacionPorIdQTAS_(distribucionSheet, distribucionHeaders,
+    existentes, filasObjetivo.concat(anuladas), 'Distribucion_ID') };
 }
 
 function registrarDistribucionVentaNuevaQTAS_(venta, pagos, options) {
