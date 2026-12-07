@@ -124,7 +124,8 @@ function editarCompraCompletaQTAS_(payload) {
       linea: linea, index: index, productosActivosIndex: productos, itemsCatalogoIndex: catalogo
     }));
     const totalCompra = redondear_(sumar_(nuevas.map(row => row.Costo_Total_Linea)));
-    const origenes = construirFilasCompraOrigenesFondosQTAS_({
+    const conservarFondos = preservarFondosEdicionCompraQTAS_(original, anteriores, nuevas, prevOrigen, payload);
+    const origenes = conservarFondos ? { rows: prevOrigen } : construirFilasCompraOrigenesFondosQTAS_({
       compraId: compraId, fechaCompra: fechaBase,
       origenFondos: normalizarOrigenFondosQTAS_(payload.origenFondos),
       lineas: nuevas, comentarioCompra: texto_(payload.comentarioCompra)
@@ -404,6 +405,40 @@ function ventaEdicionAdministrativaQTAS_(original, detalle, pagos, payload) {
       payload.lineas.map(proyeccionInputLineaVentaEdicionQTAS_)) &&
     pagos.length === (payload.pagos || []).length &&
     pagos.every((row, i) => numero_(row.Monto_Pago) === numero_(payload.pagos[i].monto));
+}
+
+// Un cuadre manual es un hecho financiero, no una regla que se pueda
+// reconstruir a partir de la primera fila del origen de fondos.
+function preservarFondosEdicionCompraQTAS_(original, anteriores, nuevas, origenes, payload) {
+  const filas = origenes || [];
+  if (!filas.length) return false;
+  const origen = normalizarOrigenFondosQTAS_(filas[0].Origen_Fondos);
+  const manual = filas.some(row => /cuadre/i.test(texto_(row.Fuente_Registro)) ||
+    normalizarOrigenFondosQTAS_(row.Origen_Fondos) !== origen);
+  const mismaFecha = fechaInput_(original.Fecha_Compra) === texto_(payload.fechaCompra);
+  const mismoOrigen = origen === normalizarOrigenFondosQTAS_(payload.origenFondos);
+  const index = new Map((anteriores || []).map(row => [texto_(row.Compra_Detalle_ID), row]));
+  const mismosImportes = index.size === anteriores.length && anteriores.length === nuevas.length &&
+    nuevas.every(row => {
+      const anterior = index.get(texto_(row.Compra_Detalle_ID));
+      return anterior && texto_(anterior.Item) === texto_(row.Item) &&
+        texto_(anterior.Tipo_Item) === texto_(row.Tipo_Item) &&
+        texto_(anterior.Unidad) === texto_(row.Unidad) &&
+        Math.abs(numero_(anterior.Costo_Total_Linea) - numero_(row.Costo_Total_Linea)) <= 0.009;
+    });
+  if (manual && (!mismaFecha || !mismoOrigen || !mismosImportes)) {
+    throw new Error('Esta compra tiene fondos cuadrados manualmente. No se pueden cambiar fecha, origen, items o importes sin reconciliar sus aportes.');
+  }
+  if (!mismaFecha || !mismoOrigen || !mismosImportes) return false;
+  const filasPorDetalle = {};
+  filas.forEach(row => {
+    const id = texto_(row.Compra_Detalle_ID);
+    if (!index.has(id)) throw new Error('Asignacion de fondos sin detalle de compra. Reconciliar antes de editar.');
+    if (!filasPorDetalle[id]) filasPorDetalle[id] = [];
+    filasPorDetalle[id].push(row);
+  });
+  validarAsignacionesActualesCompraQTAS_({ detalles: anteriores, filasPorDetalle });
+  return true;
 }
 
 function compraEdicionSoloMedioQTAS_(original, detalle, origenes, payload) {
