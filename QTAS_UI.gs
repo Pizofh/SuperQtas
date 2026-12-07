@@ -16,6 +16,7 @@ function onOpen() {
 function crearSalidaAppQTAS_(vistaInicial) {
   const template = HtmlService.createTemplateFromFile('App');
   template.vistaInicial = vistaInicial || 'ventas';
+  template.ambitoCola = ScriptApp.getScriptId() + ':' + Session.getTemporaryActiveUserKey();
 
   return template
     .evaluate()
