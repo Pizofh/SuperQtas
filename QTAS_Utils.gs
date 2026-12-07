@@ -626,25 +626,7 @@ function actualizarFilaObjeto_(sheet, rowNumber, headers, obj) {
 }
 
 function siguienteIdNumerico_(sheet, headerName) {
-  const headers = getHeaders_(sheet);
-  const col = headers.indexOf(headerName) + 1;
-  const lastRow = sheet ? sheet.getLastRow() : 0;
-
-  if (!col || lastRow < 2) return 1;
-
-  const ultimoValor = numero_(sheet.getRange(lastRow, col).getValue());
-  if (ultimoValor > 0) {
-    return ultimoValor + 1;
-  }
-
-  const values = sheet
-    .getRange(2, col, lastRow - 1, 1)
-    .getValues()
-    .flat()
-    .map(numero_)
-    .filter(n => n > 0);
-
-  return values.length ? Math.max.apply(null, values) + 1 : 1;
+  return maximoIdNumericoHojaQTAS_(sheet, headerName) + 1;
 }
 
 function siguienteIdConPrefijo_(sheet, headerName, prefix, padLength) {
@@ -652,28 +634,14 @@ function siguienteIdConPrefijo_(sheet, headerName, prefix, padLength) {
   const col = headers.indexOf(headerName) + 1;
   const size = padLength || 6;
   const lastRow = sheet ? sheet.getLastRow() : 0;
-
-  if (!col || lastRow < 2) {
-    return prefix + String(1).padStart(size, '0');
-  }
-
-  const ultimoValor = texto_(sheet.getRange(lastRow, col).getValue());
-  const ultimoMatch = ultimoValor.match(/(\d+)$/);
-  if (ultimoMatch) {
-    return prefix + String(Number(ultimoMatch[1]) + 1).padStart(size, '0');
-  }
-
-  const maxValue = sheet
-    .getRange(2, col, lastRow - 1, 1)
-    .getValues()
-    .flat()
-    .map(texto_)
-    .map(value => {
-      const match = value.match(/(\d+)$/);
-      return match ? Number(match[1]) : 0;
-    })
-    .reduce((max, value) => Math.max(max, value), 0);
-
+  if (!col) throw new Error('Falta columna de identificadores: ' + headerName);
+  const maxValue = lastRow < 2 ? 0 : sheet
+    .getRange(2, col, lastRow - 1, 1).getValues()
+    .reduce((max, row) => {
+      const id = texto_(row[0]);
+      const suffix = id.startsWith(prefix) ? id.slice(prefix.length) : '';
+      return /^\d+$/.test(suffix) ? Math.max(max, Number(suffix)) : max;
+    }, 0);
   return prefix + String(maxValue + 1).padStart(size, '0');
 }
 
@@ -723,7 +691,8 @@ function maximoIdNumericoHojaQTAS_(sheet, headerName) {
   const col = headers.indexOf(headerName) + 1;
   const lastRow = sheet ? sheet.getLastRow() : 0;
 
-  if (!col || lastRow < 2) return 0;
+  if (!col) throw new Error('Falta columna de identificadores: ' + headerName);
+  if (lastRow < 2) return 0;
 
   return sheet
     .getRange(2, col, lastRow - 1, 1)
