@@ -16,6 +16,7 @@ function onOpen() {
 function crearSalidaAppQTAS_(vistaInicial) {
   const template = HtmlService.createTemplateFromFile('App');
   template.vistaInicial = vistaInicial || 'ventas';
+  template.ambitoCola = ScriptApp.getScriptId() + ':' + Session.getTemporaryActiveUserKey();
 
   return template
     .evaluate()
@@ -183,8 +184,6 @@ function getCatalogoQTAS(fechaVenta) {
   }));
 
   const priceCache = cargarPreciosReferenciaEnMemoria_();
-  cargarReglasDistribucionEnMemoria_();
-
   const productosConPrecio = productos.map(producto => ({
     producto: producto.producto,
     unidad: producto.unidad,
@@ -280,4 +279,26 @@ function serializarDeudoresDashboardQTAS_(rows) {
   return (rows || []).map(row => Object.assign({}, row, {
     Ultima_Fecha: row.Ultima_Fecha ? fechaInput_(row.Ultima_Fecha) : ''
   }));
+}
+
+ 
+// Una lectura por hoja para los cuatro paneles. Mantener la semantica de
+// ventas recientes directas y serializar fechas antes de devolver al navegador.
+function getPanelesHistorialQTAS() {
+  const ss = validarModeloSoloLecturaQTAS_({
+    sheetNames: [QTAS.sheets.ventas, QTAS.sheets.pagos, QTAS.sheets.ventasEnvio],
+    validarConfig: false
+  });
+  const ventas = leerObjetos_(ss.getSheetByName(QTAS.sheets.ventas));
+  const pagos = leerObjetos_(ss.getSheetByName(QTAS.sheets.pagos));
+  const seguimientos = leerEstadosEnvioVentasQTAS_(ss);
+  const estado = construirEstadoVentasQTAS_({ ss: ss, ventas: ventas, pagos: pagos });
+  return {
+    ventasPendientes: ventasPendientesDesdeEstadoQTAS_(estado),
+    deudores: serializarDeudoresDashboardQTAS_(construirDeudoresQTAS_(estado)),
+    enviosPendientes: construirEnviosPendientesQTAS_(estado, seguimientos),
+    cuadresPendientes: construirCuadresPendientesQTAS_(estado, ss, { pagos: pagos, seguimientos: seguimientos }),
+    cuadresComprasPendientes: construirCuadresComprasPendientesQTAS_(ss),
+    ventasRecientes: listarVentasRecientesDirectasQTAS_(ss, ventas)
+  };
 }

@@ -1,8 +1,6 @@
 function sincronizarDistribucionVentaQTAS_(ventaId) {
   const ventaIdNumero = numero_(ventaId);
-  if (ventaIdNumero <= 0) {
-    return { ok: false, filas: 0, pagos: 0 };
-  }
+  if (ventaIdNumero <= 0) return { ok: false, filas: 0, pagos: 0 };
 
   const ss = SpreadsheetApp.getActive();
   const ventasSheet = ss.getSheetByName(QTAS.sheets.ventas);
@@ -11,78 +9,42 @@ function sincronizarDistribucionVentaQTAS_(ventaId) {
   const ventaHeaders = getHeaders_(ventasSheet);
   const pagoHeaders = getHeaders_(pagosSheet);
   const distribucionHeaders = getHeaders_(distribucionSheet);
-  const reglasCache = cargarReglasDistribucionEnMemoria_();
-
-  const ventaOriginal = leerObjetosConMeta_(ventasSheet)
-    .find(row => numero_(row.Venta_ID) === ventaIdNumero);
-
-  if (!ventaOriginal) {
-    return { ok: false, filas: 0, pagos: 0 };
-  }
-
+  const ventas = leerObjetosPorIdNumericoQTAS_(ventasSheet, 'Venta_ID', ventaIdNumero);
+  if (!ventas.length) return { ok: false, filas: 0, pagos: 0 };
+  if (ventas.length !== 1) throw new Error('Venta duplicada en la distribucion.');
+  const ventaOriginal = ventas[0];
+  const pagosOriginales = leerObjetosPorIdNumericoQTAS_(pagosSheet, 'Venta_ID', ventaIdNumero);
+  const necesitaReglas = !snapshotDistribucionVentaCompletoQTAS_(ventaOriginal) ||
+    pagosOriginales.some(row => !snapshotDistribucionPagoCompletoQTAS_(row));
+  const reglasCache = necesitaReglas ? cargarReglasDistribucionEnMemoria_() : [];
   const venta = completarSnapshotDistribucionVentaFilaQTAS_(ventaOriginal, reglasCache);
-  if (venta.__needsSave) {
-    actualizarFilaObjeto_(ventasSheet, venta.__rowNumber, ventaHeaders, venta);
-  }
+  const pagos = pagosOriginales.map(row => completarSnapshotDistribucionPagoFilaQTAS_(row, reglasCache));
+  const distribucion = planDistribucionVentaQTAS_(distribucionSheet, distribucionHeaders, venta, pagos);
+  const planes = [];
+  if (venta.__needsSave) planes.push(planificarSincronizacionReversibleQTAS_(ventasSheet, ventaHeaders,
+    [ventaOriginal], [venta], 'Venta_ID'));
+  if (pagos.some(row => row.__needsSave)) planes.push(planificarSincronizacionReversibleQTAS_(pagosSheet, pagoHeaders,
+    pagosOriginales, pagos, 'Pago_ID'));
+  planes.push(distribucion.plan);
+  ejecutarPlanesReversiblesQTAS_(planes);
+  return { ok: true, filas: distribucion.filas, pagos: pagos.length };
+}
 
-  const pagos = leerObjetosConMeta_(pagosSheet)
-    .filter(row => numero_(row.Venta_ID) === ventaIdNumero)
-    .map(row => completarSnapshotDistribucionPagoFilaQTAS_(row, reglasCache));
-
-  pagos.forEach(pago => {
-    if (pago.__needsSave) {
-      actualizarFilaObjeto_(pagosSheet, pago.__rowNumber, pagoHeaders, pago);
-    }
-  });
-
+function planDistribucionVentaQTAS_(distribucionSheet, distribucionHeaders, venta, pagos) {
+  const ventaIdNumero = numero_(venta.Venta_ID);
   const filasObjetivo = [construirFilaDistribucionVentaQTAS_(venta)]
     .concat(pagos.map(pago => construirFilaDistribucionPagoQTAS_(pago, venta)));
+  const existentes = leerObjetosPorIdNumericoQTAS_(distribucionSheet, 'Venta_ID', ventaIdNumero);
+  const idsObjetivo = new Set(filasObjetivo.map(row => texto_(row.Distribucion_ID)));
 
-  const existentes = leerObjetosConMeta_(distribucionSheet)
-    .filter(row => numero_(row.Venta_ID) === ventaIdNumero);
-  const existentesPorId = {};
-  const objetivosPorId = {};
-
-  existentes.forEach(row => {
-    existentesPorId[texto_(row.Distribucion_ID)] = row;
-  });
-
-  filasObjetivo.forEach(fila => {
-    objetivosPorId[texto_(fila.Distribucion_ID)] = fila;
-    const existente = existentesPorId[texto_(fila.Distribucion_ID)];
-
-    if (existente) {
-      actualizarFilaObjeto_(
-        distribucionSheet,
-        existente.__rowNumber,
-        distribucionHeaders,
-        Object.assign({}, existente, fila)
-      );
-      return;
-    }
-
-    escribirFilas_(distribucionSheet, [filaDesdeHeaders_(distribucionHeaders, fila)]);
-  });
-
-  existentes.forEach(row => {
-    const distribucionId = texto_(row.Distribucion_ID);
-    if (objetivosPorId[distribucionId]) return;
-
-    const anulada = Object.assign({}, row, {
-      Monto_Base: 0,
-      Steve_Valor: 0,
-      Majo_Valor: 0,
-      Mush_Valor: 0,
+  // Conservar la semantica de anulacion: no eliminar distribuciones obsoletas.
+  const anuladas = existentes.filter(row => !idsObjetivo.has(texto_(row.Distribucion_ID)))
+    .map(row => Object.assign({}, row, {
+      Monto_Base: 0, Steve_Valor: 0, Majo_Valor: 0, Mush_Valor: 0,
       Estado_Registro: QTAS.status.registro.anulado
-    });
-    actualizarFilaObjeto_(distribucionSheet, row.__rowNumber, distribucionHeaders, anulada);
-  });
-
-  return {
-    ok: true,
-    filas: filasObjetivo.length,
-    pagos: pagos.length
-  };
+    }));
+  return { filas: filasObjetivo.length, plan: planificarSincronizacionReversibleQTAS_(distribucionSheet, distribucionHeaders,
+    existentes, filasObjetivo.concat(anuladas), 'Distribucion_ID') };
 }
 
 function registrarDistribucionVentaNuevaQTAS_(venta, pagos, options) {

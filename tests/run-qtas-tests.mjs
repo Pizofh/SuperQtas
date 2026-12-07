@@ -5,6 +5,7 @@ import { google } from 'googleapis';
 import { SCENARIOS } from './scenarios.mjs';
 import { createGoogleAuthClient, DEFAULT_GOOGLE_SCOPES } from './google-auth.mjs';
 import { retryQaReset } from './reset-retry.mjs';
+import { buildPerformanceReport } from './performance-report.mjs';
 
 const DEFAULT_CONFIG = {
   credentialsPath: './tests/google-oauth.credentials.json',
@@ -13,6 +14,7 @@ const DEFAULT_CONFIG = {
   authMode: 'auto',
   devMode: true,
   failureArtifactPath: './tests/.artifacts/last-failure.json',
+  performanceArtifactPath: './tests/.artifacts/performance.json',
   scopes: DEFAULT_GOOGLE_SCOPES.slice()
 };
 
@@ -32,7 +34,8 @@ async function main() {
   const config = await loadConfig(args.configPath);
   const auth = await createGoogleAuthClient(config);
   const scriptClient = google.script({ version: 'v1', auth });
-  const context = createScenarioContext(config, scriptClient);
+  const metrics = { scenario: null, calls: [] };
+  const context = createScenarioContext(config, scriptClient, metrics);
 
   if (args.probe) {
     const report = await context.probe();
@@ -46,6 +49,7 @@ async function main() {
   const results = [];
 
   for (const scenario of selected) {
+    metrics.scenario = scenario.id;
     const startedAt = Date.now();
     console.log(`\n[RUN] ${scenario.id} | ${scenario.title}`);
 
@@ -59,9 +63,13 @@ async function main() {
       console.error(`[FAIL] ${scenario.id} (${elapsedMs} ms)`);
       console.error(`       ${error.message}`);
 
-      const artifact = await buildFailureArtifact(context, scenario, error);
-      await writeFailureArtifact(config.failureArtifactPath, artifact);
       results.push({ id: scenario.id, ok: false, elapsedMs, error: error.message });
+      try {
+        const artifact = await buildFailureArtifact(context, scenario, error);
+        await writeFailureArtifact(config.failureArtifactPath, artifact);
+      } catch (diagnosticError) {
+        console.error('[QA DIAGNOSTIC] ' + diagnosticError.message);
+      }
       if (args.failFast) {
         console.error('[STOP] Deteniendo la suite tras el primer fallo (--fail-fast).');
         break;
@@ -69,6 +77,10 @@ async function main() {
     }
   }
 
+  const performanceReport = buildPerformanceReport(selected, results, metrics.calls);
+  await writeFailureArtifact(config.performanceArtifactPath, performanceReport);
+  console.log('[QA PERF] ' + JSON.stringify({ selected: performanceReport.selected, executed: performanceReport.executed,
+    reset: performanceReport.reset, operations: performanceReport.operations }));
   const passed = results.filter(item => item.ok).length;
   const failed = results.length - passed;
   console.log(`\nResumen: ${passed}/${results.length} escenario(s) ok, ${failed} fallo(s).`);
@@ -168,6 +180,7 @@ async function loadConfig(configPath) {
     ? resolveProjectPath(merged.serviceAccountPath)
     : '';
   merged.failureArtifactPath = resolveProjectPath(merged.failureArtifactPath);
+  merged.performanceArtifactPath = resolveProjectPath(merged.performanceArtifactPath);
   return merged;
 }
 
@@ -200,26 +213,36 @@ function printScenarioList(scenarios) {
   });
 }
 
-function createScenarioContext(config, scriptClient) {
+function createScenarioContext(config, scriptClient, metrics) {
   const executionTargetId = resolveExecutionScriptId_(config);
 
   return {
     async call(functionName, ...parameters) {
       const startedAt = Date.now();
       let response;
+      let attempts = 0;
+      const sample = (ok, result) => metrics.calls.push({ scenario: metrics.scenario, operation: functionName,
+        elapsedMs: Date.now() - startedAt, ok, attempts,
+        serverMs: typeof result?.performance?.totalMs === 'number' ? result.performance.totalMs : null });
       try {
         response = await ejecutarConReintentoApiGoogle_(
           `Apps Script run ${functionName}`,
-          () => scriptClient.scripts.run({
+          () => {
+            attempts++;
+            return scriptClient.scripts.run({
             scriptId: executionTargetId,
             requestBody: {
               function: functionName,
               parameters,
               devMode: Boolean(config.devMode)
             }
-          })
+          }, { retry: false });
+          },
+          // An ambiguous network failure may have committed a mutation. Never replay it.
+          { maxAttempts: /^(get|obtener|testSnapshotQTAS$|testPingQTAS$)/.test(functionName) ? 3 : 1 }
         );
       } catch (error) {
+        sample(false);
         console.error(`[API FAIL] ${functionName} (${Date.now() - startedAt} ms)`);
         throw createAppsScriptTransportError(functionName, error, config);
       }
@@ -230,10 +253,12 @@ function createScenarioContext(config, scriptClient) {
       }
       const operation = response.data || {};
       if (operation.error) {
+        sample(false);
         throw createAppsScriptExecutionError(functionName, operation.error);
       }
 
       const result = operation.response ? operation.response.result : null;
+      sample(result?.ok !== false, result);
       // registrarVentaQTAS ya devuelve perfil por paso. Mostrarlo en CI solo
       // cuando la operacion fue lenta, para investigar Sheets/lock/posventa.
       if (elapsedMs >= 10000 && result && result.performance &&

@@ -8,6 +8,7 @@ const code = fs.readFileSync(new URL('../QTAS_Compras.gs', import.meta.url), 'ut
 function harness(detalle) {
   let rebuilds = 0;
   let inventoryCalls = 0;
+  let targetedReads = 0;
   const sheet = { name: 'Compra_Detalle' };
   const ss = { getSheetByName: name => name === 'Compra_Detalle' ? sheet : null };
   const ctx = vm.createContext({
@@ -18,6 +19,12 @@ function harness(detalle) {
     normalizarClaveTexto_: value => String(value ?? '').trim().toLowerCase(),
     esRegistroAnulado_: () => false,
     leerObjetos_: () => detalle,
+    leerObjetosPorIdNumericoQTAS_: (target, header, id) => {
+      assert.equal(target, sheet);
+      assert.equal(header, 'Compra_ID');
+      targetedReads++;
+      return detalle.filter(row => Number(row[header]) === Number(id));
+    },
     fechaInput_: date => date.toISOString().slice(0, 10),
     sincronizarInventarioDesdeCompraQTAS_: () => {
       inventoryCalls += 1;
@@ -29,7 +36,7 @@ function harness(detalle) {
     }
   });
   vm.runInContext(code, ctx, { filename: 'QTAS_Compras.gs' });
-  return { ctx, ss, getRebuilds: () => rebuilds, getInventoryCalls: () => inventoryCalls };
+  return { ctx, ss, getRebuilds: () => rebuilds, getInventoryCalls: () => inventoryCalls, getTargetedReads: () => targetedReads };
 }
 
 test('una compra exclusivamente de gastos no reconstruye costos calculados', () => {
@@ -41,6 +48,7 @@ test('una compra exclusivamente de gastos no reconstruye costos calculados', () 
     Costo_Unitario: 50000
   }]);
   const result = h.ctx.procesarPostCompraDetalleQTAS_(h.ss, [138], new Date());
+  assert.equal(h.getTargetedReads(), 1);
   assert.equal(h.getRebuilds(), 0);
   assert.equal(h.getInventoryCalls(), 1);
   assert.equal(result.costoProductoCalculado.ok, true);
@@ -69,4 +77,16 @@ test('una compra mixta con gasto y producto conserva el recalculo', () => {
   ]);
   h.ctx.procesarPostCompraDetalleQTAS_(h.ss, [138], new Date());
   assert.equal(h.getRebuilds(), 1);
+});
+
+test('reutiliza detalles en memoria y permite forzar costos tras una edicion', () => {
+  const h = harness([]);
+  const result = h.ctx.procesarPostCompraDetalleQTAS_(h.ss, [138], new Date(), {
+    detalleRows: [{ Compra_ID: 138, Tipo_Item: 'Gasto', Impacta_Costo: false }],
+    forzarCostos: true
+  });
+  assert.equal(h.getTargetedReads(), 0);
+  assert.equal(h.getInventoryCalls(), 1);
+  assert.equal(h.getRebuilds(), 1);
+  assert.equal(result.costoProductoCalculado.ok, true);
 });

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 function ventaPayloadBase(overrides = {}) {
   return {
     fechaVenta: '2026-06-20',
@@ -72,6 +74,12 @@ function batchStep(functionName, ...parameters) {
     functionName,
     parameters
   };
+}
+
+// Apps Script API can reorder object keys on each response. Compare values
+// recursively, preserving row order, types, missing fields and array contents.
+export function assertSameSnapshotRows(ctx, actual, expected, message) {
+  ctx.assert(isDeepStrictEqual(actual, expected), message);
 }
 
 export const SCENARIOS = [
@@ -432,6 +440,54 @@ export const SCENARIOS = [
 
       ctx.equal(ctx.num(costo.Costo_Unitario_Usado), 10000, 'La cola debe usar el costo directo vigente.');
       ctx.equal(ctx.num(stock.Stock_Actual), 9, 'La venta en cola debe descontar una unidad del stock.');
+    }
+  },
+  {
+    id: 'registros_consecutivos_en_cola',
+    title: 'Compras y ventas consecutivas confirman registros antes de procesar lotes',
+    tags: ['compras', 'ventas', 'queue'],
+    run: async ctx => {
+      await ctx.reset();
+      const producto = 'ProdColaQA';
+      await ctx.call('guardarProductoConfiguracionQTAS', { producto, unidad: 'und', activo: true });
+      const compras = [];
+      for (let i = 0; i < 2; i++) {
+        const resp = await ctx.call('registrarCompraQTAS', compraPayloadBase({
+          proveedor: 'Proveedor Cola ' + i,
+          procesarPostCompraSincrono: false, programarPostCompra: false,
+          lineas: [compraLinea('Producto', producto, 5, 'und', 50000, true)]
+        }));
+        ctx.assert(resp.ok && resp.postProceso.queued, 'Compra confirmada con postproceso pendiente.');
+        compras.push(resp);
+      }
+      const ventas = [];
+      for (let i = 0; i < 2; i++) {
+        const resp = await ctx.call('registrarVentaQTAS', ventaPayloadBase({
+          cliente: { nombre: 'Cliente Cola ' + i },
+          procesarPostVentaSincrono: false, programarPostVenta: false,
+          lineas: [ventaLinea(producto, 1, 'und', 15000)],
+          pagos: [pagoLinea('Efectivo', 15000)]
+        }));
+        ctx.assert(resp.ok && resp.postProceso.queued, 'Venta confirmada con postproceso pendiente.');
+        ventas.push(resp);
+      }
+      ctx.assert(compras[0].compraId !== compras[1].compraId, 'IDs de compra distintos.');
+      ctx.assert(ventas[0].ventaId !== ventas[1].ventaId, 'IDs de venta distintos.');
+      const previo = await snapshotLigero(ctx, { sheetNames: ['Compras','Compra_Detalle','Ventas','Venta_Detalle','Pagos','Distribucion_Ingresos','Inventario_Movimientos'] });
+      for (const sheet of ['Compras','Compra_Detalle','Ventas','Venta_Detalle','Pagos']) ctx.equal(ctx.sheetRows(previo,sheet).length,2,'Registros confirmados: '+sheet);
+      ctx.equal(ctx.sheetRows(previo,'Distribucion_Ingresos').length,4,'Distribucion confirmada antes del worker.');
+      ctx.equal(ctx.sheetRows(previo,'Inventario_Movimientos').length,0,'El registro no debe procesar inventario sincronicamente.');
+      const compraWorker = await ctx.call('procesarColaPostCompraQTAS');
+      ctx.assert(compraWorker.ok && compraWorker.pending === 0,'Drenar compras en lote.');
+      ctx.equal(ctx.num(compraWorker.processed),2,'Dos compras procesadas.');
+      const ventaWorker = await ctx.call('procesarColaPostVentaQTAS');
+      ctx.assert(ventaWorker.ok && ventaWorker.pending === 0,'Drenar ventas en lote.');
+      ctx.equal(ctx.num(ventaWorker.processed),2,'Dos ventas procesadas.');
+      const final = await snapshotLigero(ctx, { sheetNames: ['Compras','Compra_Detalle','Ventas','Venta_Detalle','Pagos','Distribucion_Ingresos','Inventario_Snapshot','Venta_Detalle_Costos_Calc'] });
+      for (const sheet of ['Compras','Compra_Detalle','Ventas','Venta_Detalle','Pagos','Distribucion_Ingresos']) assertSameSnapshotRows(ctx,ctx.sheetRows(final,sheet),ctx.sheetRows(previo,sheet),'El postproceso no debe modificar '+sheet);
+      const stock = ctx.findRow(final,'Inventario_Snapshot',row => row.Tipo_Item === 'Producto' && row.Item === producto && row.Unidad === 'und','Stock del lote.');
+      ctx.equal(ctx.num(stock.Stock_Actual),8,'Diez unidades compradas menos dos vendidas.');
+      ctx.equal(ctx.sheetRows(final,'Venta_Detalle_Costos_Calc').length,2,'Analitica de ambas ventas.');
     }
   },
   {
@@ -1675,7 +1731,7 @@ export const SCENARIOS = [
       });
       ctx.assert(edicionCompra.ok && ctx.num(edicionCompra.compraId) === ctx.num(compra.compraId),
         'La edicion de compra debe conservar el ID.');
-      ctx.assert(edicionCompra.backupId, 'La compra editada debe guardar un backup verificado.');
+      ctx.assert(!edicionCompra.backupId, 'La edicion estructural no debe generar un backup del libro.');
       const postCompra = await ctx.call('procesarColaPostCompraQTAS');
       ctx.assert(postCompra.ok && (postCompra.results || []).some(row => row.completed),
         'La compra editada debe completar el postproceso.');
@@ -1705,7 +1761,7 @@ export const SCENARIOS = [
       });
       ctx.assert(edicionVenta.ok && ctx.num(edicionVenta.ventaId) === ctx.num(venta.ventaId),
         'La edicion de venta debe conservar el ID.');
-      ctx.assert(edicionVenta.backupId, 'La venta editada debe guardar un backup verificado.');
+      ctx.assert(!edicionVenta.backupId, 'La edicion estructural no debe generar un backup del libro.');
       const postVenta = await ctx.call('procesarColaPostVentaQTAS');
       ctx.assert(postVenta.ok && (postVenta.results || []).some(row => row.completed),
         'La venta editada debe completar el postproceso.');
@@ -1721,6 +1777,207 @@ export const SCENARIOS = [
         .filter(row => row.Fuente_Tipo === 'Venta' && ctx.num(row.Venta_ID) === ctx.num(venta.ventaId));
       ctx.equal(salidas.length, 1, 'La venta editada debe registrar una sola salida de inventario.');
       ctx.equal(ctx.num(salidas[0].Cantidad), 2, 'La salida de inventario debe corresponder a la nueva cantidad.');
+    }
+  },
+  {
+    id: 'edicion_selectiva_sin_recalculo',
+    title: 'Cambiar medio de pago conserva inventario, costos y asignaciones',
+    tags: ['edicion', 'ventas', 'compras', 'smoke'],
+    run: async ctx => {
+      await ctx.reset();
+      const catalogo = await ctx.call('getCatalogoQTAS', '2026-06-20');
+      const medios = catalogo.mediosPago || [];
+      const inicial = medios.find(m => m === 'Efectivo');
+      const nuevo = medios.find(m => m !== inicial);
+      ctx.assert(inicial && nuevo, 'QA requiere dos medios de pago activos.');
+      const venta = await ctx.call('registrarVentaQTAS', ventaPayloadBase({
+        cliente: { nombre: 'Cliente Edicion Selectiva' },
+        lineas: [ventaLinea('AcSup', 1, 'g', 10000)],
+        pagos: [pagoLinea(inicial, 10000)]
+      }));
+      const ventaOriginal = await ctx.call('obtenerVentaParaEdicionQTAS', { ventaId: venta.ventaId });
+      const hojasVenta = ['Ventas', 'Venta_Detalle', 'Pagos', 'Distribucion_Ingresos',
+        'Inventario_Movimientos', 'Inventario_Snapshot', 'Venta_Detalle_Costos_Calc',
+        'Producciones', 'Produccion_Detalle'];
+      const antes = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      const payload = {
+        ...ventaOriginal,
+        pagos: ventaOriginal.pagos.map(p => ({ ...p, medio: nuevo }))
+      };
+      const resultado = await ctx.call('editarVentaQTAS', payload);
+      ctx.assert(resultado.ok && resultado.selective && !resultado.backupId &&
+        !resultado.postProceso.queued, 'La edicion administrativa no debe copiar ni encolar.');
+      ctx.equal(resultado.cambiosCeldas, 2, 'Solo medio de pago y su distribucion deben cambiar.');
+      const despues = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      for (const hoja of hojasVenta) {
+        const esperado = ctx.sheetRows(antes, hoja).map(row =>
+          hoja === 'Pagos' || (hoja === 'Distribucion_Ingresos' && row.Fuente_Tipo === 'Pago')
+            ? { ...row, Medio_Pago: nuevo } : row);
+        assertSameSnapshotRows(ctx, ctx.sheetRows(despues, hoja), esperado,
+          'Cambio inesperado en ' + hoja);
+      }
+      const recargada = await ctx.call('obtenerVentaParaEdicionQTAS', { ventaId: venta.ventaId });
+      const sinCambios = await ctx.call('editarVentaQTAS', recargada);
+      ctx.assert(sinCambios.ok && sinCambios.sinCambios && sinCambios.cambiosCeldas === 0,
+        'Guardar sin cambios debe ser una operacion vacia.');
+      await ctx.expectError('editarVentaQTAS', [payload], 'La venta cambio desde que abriste el editor');
+      const trasRechazo = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      for (const hoja of hojasVenta) {
+        assertSameSnapshotRows(ctx, ctx.sheetRows(trasRechazo, hoja),
+          ctx.sheetRows(despues, hoja), 'El rechazo no debe escribir en ' + hoja);
+      }
+
+      await ctx.reset();
+      const compra = await ctx.call('registrarCompraQTAS', compraPayloadBase({
+        medioPago: inicial,
+        lineas: [compraLinea('Insumo', 'Caja', 3, 'und', 3000, true, 'Inicial')]
+      }));
+      const compraOriginal = await ctx.call('obtenerCompraParaEdicionQTAS', { compraId: compra.compraId });
+      const hojasCompra = ['Compras', 'Compra_Detalle', 'Compra_Origenes_Fondos',
+        'Costos_Referencia', 'Costo_Producto_Calc', 'Inventario_Movimientos', 'Inventario_Snapshot'];
+      const antesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      const resultadoCompra = await ctx.call('editarCompraQTAS', { ...compraOriginal, medioPago: nuevo });
+      ctx.assert(resultadoCompra.ok && resultadoCompra.selective && !resultadoCompra.backupId &&
+        !resultadoCompra.postProceso.queued, 'Editar medio de compra no debe copiar ni encolar.');
+      ctx.equal(resultadoCompra.cambiosCeldas, 1, 'Solo el medio de compra debe cambiar.');
+      const despuesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      for (const hoja of hojasCompra) {
+        const esperado = ctx.sheetRows(antesCompra, hoja).map(row =>
+          hoja === 'Compras' ? { ...row, Medio_Pago: nuevo } : row);
+        assertSameSnapshotRows(ctx, ctx.sheetRows(despuesCompra, hoja), esperado,
+          'Cambio inesperado en ' + hoja);
+      }
+    }
+  },
+  {
+    id: 'cuadres_desde_formulario_sin_efectos_colaterales',
+    title: 'Marcar compras y ventas para cuadrar desde registro y edicion',
+    tags: ['compras', 'ventas', 'cuadres', 'edicion'],
+    run: async ctx => {
+      await ctx.reset();
+      const venta = await ctx.call('registrarVentaQTAS', ventaPayloadBase({
+        cliente: { nombre: 'Cliente Cuadre Formulario' },
+        lineas: [ventaLinea('AcSup', 1, 'g', 10000)],
+        pagos: [pagoLinea('Efectivo', 10000)],
+        pendienteCuadre: true,
+        pendienteEnvio: true,
+        tipoEntrega: 'Recoge'
+      }));
+      ctx.assert(venta.ok && venta.pendienteCuadre, 'La venta debe registrarse pendiente de cuadre.');
+      let pendientes = await ctx.call('getCuadresPendientesQTAS');
+      ctx.assert(pendientes.some(row => ctx.num(row.ventaId) === ctx.num(venta.ventaId)), 'La venta debe aparecer en cuadres.');
+      const hojasVenta = ['Ventas','Venta_Detalle','Pagos','Distribucion_Ingresos','Inventario_Movimientos','Inventario_Snapshot','Venta_Detalle_Costos_Calc'];
+      const antesVenta = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      await ctx.call('resolverVentaCuadreQTAS', { ventaId: venta.ventaId });
+      const editorVenta = await ctx.call('obtenerVentaParaEdicionQTAS', { ventaId: venta.ventaId });
+      ctx.equal(editorVenta.pendienteCuadre, false, 'El editor debe leer el estado resuelto.');
+      const editada = await ctx.call('editarVentaQTAS', { ...editorVenta, pendienteCuadre: true });
+      ctx.assert(editada.ok && editada.selective && editada.pendienteCuadre && !editada.backupId, 'Marcar cuadre no requiere backup.');
+      pendientes = await ctx.call('getCuadresPendientesQTAS');
+      ctx.equal(pendientes.length, 1, 'El cuadre no debe duplicarse.');
+      ctx.equal(String(pendientes[0].tipoEntrega), 'Recoge', 'Debe conservarse el seguimiento de entrega.');
+      const despuesVenta = await snapshotLigero(ctx, { sheetNames: hojasVenta });
+      for (const hoja of hojasVenta) {
+        assertSameSnapshotRows(ctx, ctx.sheetRows(despuesVenta, hoja), ctx.sheetRows(antesVenta, hoja), 'El cuadre no debe modificar ' + hoja);
+      }
+
+      await ctx.reset();
+      // El reset elimina las reglas de fondos; el escenario debe sembrar la suya.
+      await ctx.call('guardarReglaOrigenFondosFrontendQTAS', {
+        origenFondos: 'Caja', fechaDesde: '2026-06-01',
+        steve: 40, majo: 40, mush: 20, nota: 'Regla de Caja para cuadre QA'
+      });
+      const compra = await ctx.call('registrarCompraQTAS', compraPayloadBase({
+        proveedor: 'Proveedor Cuadre Formulario',
+        origenFondos: 'Caja',
+        lineas: [compraLinea('Insumo', 'Caja', 3, 'und', 3000, true)],
+        pendienteCuadre: true
+      }));
+      ctx.assert(compra.ok && compra.pendienteCuadre, 'La compra debe quedar pendiente de cuadre.');
+      const vecina = await ctx.call('registrarCompraQTAS', compraPayloadBase({
+        proveedor: 'Proveedor Vecino',
+        origenFondos: 'Caja',
+        lineas: [compraLinea('Insumo', 'CajaVecinaQA', 2, 'und', 2000, true)]
+      }));
+      let comprasPendientes = await ctx.call('getCuadresComprasPendientesQTAS');
+      ctx.equal(comprasPendientes.length, 1, 'Solo la compra marcada debe estar pendiente.');
+      ctx.equal(ctx.num(comprasPendientes[0].compraId), ctx.num(compra.compraId), 'ID de compra pendiente.');
+      const hojasCompra = ['Compras','Compra_Detalle','Costos_Referencia','Costo_Producto_Calc','Inventario_Movimientos','Inventario_Snapshot','Compra_Origenes_Fondos'];
+      const antesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      const cuadre = await ctx.call('cuadrarFondosCompraQTAS', {
+        compraId: compra.compraId,
+        aportes: { Caja: 1000, Steve: 0, Majo: 0, Mush: 2000 },
+        comentarioCuadre: 'Cuadre QA'
+      });
+      ctx.assert(cuadre.ok, 'Debe guardarse el cuadre.');
+      ctx.equal(cuadre.totalGeneralAntes, cuadre.totalGeneralDespues, 'Conservacion del total de fondos.');
+      comprasPendientes = await ctx.call('getCuadresComprasPendientesQTAS');
+      ctx.equal(comprasPendientes.length, 0, 'La compra cuadrada debe desaparecer de pendientes.');
+      const despuesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      for (const hoja of hojasCompra.filter(name => name !== 'Compra_Origenes_Fondos')) {
+        assertSameSnapshotRows(ctx, ctx.sheetRows(despuesCompra, hoja), ctx.sheetRows(antesCompra, hoja), 'El cuadre no debe modificar ' + hoja);
+      }
+      const ajenas = state => ctx.sheetRows(state, 'Compra_Origenes_Fondos').filter(row => ctx.num(row.Compra_ID) === ctx.num(vecina.compraId));
+      assertSameSnapshotRows(ctx, ajenas(despuesCompra), ajenas(antesCompra), 'El cuadre conserva las asignaciones de compras ajenas.');
+      const editorCompra = await ctx.call('obtenerCompraParaEdicionQTAS', { compraId: compra.compraId });
+      ctx.equal(editorCompra.pendienteCuadre, false, 'El editor debe leer el cuadre resuelto.');
+      const marcada = await ctx.call('editarCompraQTAS', { ...editorCompra, pendienteCuadre: true });
+      ctx.assert(marcada.ok && marcada.selective && marcada.pendienteCuadre && !marcada.backupId, 'La marca de cuadre debe usar edicion selectiva.');
+      comprasPendientes = await ctx.call('getCuadresComprasPendientesQTAS');
+      ctx.equal(comprasPendientes.length, 1, 'Debe reabrirse un solo pendiente.');
+      const final = await snapshotLigero(ctx, { sheetNames: hojasCompra });
+      for (const hoja of hojasCompra) {
+        assertSameSnapshotRows(ctx, ctx.sheetRows(final, hoja), ctx.sheetRows(despuesCompra, hoja), 'Marcar cuadre no debe modificar ' + hoja);
+      }
+      const historial = await ctx.call('getPanelesHistorialQTAS');
+      ctx.assert(historial.cuadresComprasPendientes.some(row => ctx.num(row.compraId) === ctx.num(compra.compraId)), 'El historial consolidado debe incluir la compra.');
+      // Reusar las mismas compras y su cuadre manual: no se requiere otro reset.
+      const editorAjuste = await ctx.call('obtenerCompraParaEdicionQTAS', { compraId: compra.compraId });
+      const ajuste = await ctx.call('editarCompraQTAS', {
+        ...editorAjuste, pendienteCuadre: false,
+        lineas: editorAjuste.lineas.map(row => ({ ...row, costoTotalLinea: 4000 }))
+      });
+      ctx.assert(ajuste.ok && ajuste.ajustePendiente && ajuste.pendienteCuadre,
+        'Una correccion de importe debe reabrir el cuadre aunque el checkbox este desmarcado.');
+      ctx.equal(ctx.num(ajuste.diferenciaPendiente), 1000, 'Debe quedar una diferencia de 1000.');
+      const [resumenAjuste, pendientesAjuste, fondosAjuste] = await ctx.batch([
+        batchStep('getResumenCompraParaCuadreFondosQTAS', { compraId: compra.compraId }),
+        batchStep('getCuadresComprasPendientesQTAS'),
+        batchStep('testSnapshotQTAS', { sheetNames: ['Compra_Origenes_Fondos','Compras_Cuadre','Compras','Compra_Detalle'],
+          includeDashboard: false, includeCompras: false, includeConfig: false })
+      ]);
+      ctx.equal(ctx.num(resumenAjuste.aportes.Caja), 1000, 'Conservar aporte de Caja.');
+      ctx.equal(ctx.num(resumenAjuste.aportes.Mush), 2000, 'Conservar aporte de Mush.');
+      ctx.equal(ctx.num(resumenAjuste.diferenciaPendiente), 1000, 'Mostrar diferencia en el resumen.');
+      ctx.assert(pendientesAjuste.some(row => ctx.num(row.compraId) === ctx.num(compra.compraId) && row.ajustePendiente),
+        'El listado debe distinguir los ajustes.');
+      assertSameSnapshotRows(ctx, ctx.sheetRows(fondosAjuste,'Compra_Origenes_Fondos'),
+        ctx.sheetRows(final,'Compra_Origenes_Fondos'), 'La correccion no debe redistribuir ningun aporte.');
+      const compraCorregida = ctx.findRow(fondosAjuste,'Compras',row => ctx.num(row.Compra_ID) === ctx.num(compra.compraId));
+      ctx.equal(ctx.num(compraCorregida.Total_Compra),4000,'Importe corregido.');
+      await ctx.expectError('cuadrarFondosCompraQTAS', [{ compraId: compra.compraId,
+        aportes: { Caja: 1000, Steve: 0, Majo: 0, Mush: 2000 } }], 'Los aportes deben sumar');
+      const regularizada = await ctx.call('cuadrarFondosCompraQTAS', {
+        compraId: compra.compraId, aportes: { Caja: 1000, Steve: 1000, Majo: 0, Mush: 2000 },
+        comentarioCuadre: 'Ajuste de importe QA'
+      });
+      ctx.equal(ctx.num(regularizada.diferenciaRegularizada), 1000, 'Regularizar exclusivamente la diferencia autorizada.');
+      ctx.equal(ctx.num(regularizada.totalGeneralDespues)-ctx.num(regularizada.totalGeneralAntes),1000,'No alterar fondos ajenos.');
+      const [pendientesFinales, fondosFinales] = await ctx.batch([
+        batchStep('getCuadresComprasPendientesQTAS'),
+        batchStep('testSnapshotQTAS', { sheetNames: ['Compra_Origenes_Fondos','Compras_Cuadre'],
+          includeDashboard: false, includeCompras: false, includeConfig: false })
+      ]);
+      ctx.equal(pendientesFinales.length,0,'El ajuste resuelto desaparece de pendientes.');
+      assertSameSnapshotRows(ctx, ajenas(fondosFinales),ajenas(final),'Conservar asignaciones de la compra vecina.');
+      const aportesFinales = ctx.sheetRows(fondosFinales,'Compra_Origenes_Fondos')
+        .filter(row => ctx.num(row.Compra_ID) === ctx.num(compra.compraId));
+      ctx.equal(aportesFinales.reduce((sum,row)=>sum+ctx.num(row.Monto_Asignado),0),4000,'Fondos finales coinciden con importe corregido.');
+      // Drenar el trabajo de la compra antes de que el siguiente escenario haga reset.
+      if (ajuste.postProceso?.queued) {
+        const worker = await ctx.call('procesarColaPostCompraQTAS');
+        ctx.assert(worker.ok, 'El worker de compra debe responder correctamente.');
+      }
     }
   }
 ];

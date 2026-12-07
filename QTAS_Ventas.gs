@@ -33,10 +33,6 @@ function registrarVentaQTAS(payload) {
       let detalleSheet;
       let pagosSheet;
       let distribucionSheet;
-      let ventasNextRow;
-      let detalleNextRow;
-      let pagosNextRow;
-      let distribucionNextRow;
       let ventaHeaders;
       let detalleHeaders;
       let pagoHeaders;
@@ -44,6 +40,7 @@ function registrarVentaQTAS(payload) {
 
       medirBloqueRendimientoQTAS_(performance, 'obtenerHojasHeaders', () => {
         ss = SpreadsheetApp.getActive();
+        if (payload.pendienteCuadre === true) obtenerHojaVentasEnvioQTAS_(ss, { create: true, validate: true });
         const sheetNames = [
           QTAS.sheets.ventas,
           QTAS.sheets.detalle,
@@ -56,9 +53,6 @@ function registrarVentaQTAS(payload) {
         ventasSheet = sheets[QTAS.sheets.ventas];
         detalleSheet = sheets[QTAS.sheets.detalle];
         distribucionSheet = sheets[QTAS.sheets.distribucionIngresos];
-        ventasNextRow = ventasSheet.getLastRow() + 1;
-        detalleNextRow = detalleSheet.getLastRow() + 1;
-        distribucionNextRow = distribucionSheet.getLastRow() + 1;
         ventaHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.ventas] : getHeaders_(ventasSheet);
         detalleHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.detalle] : getHeaders_(detalleSheet);
         distribucionHeaders = usarHeadersEstaticos
@@ -67,8 +61,7 @@ function registrarVentaQTAS(payload) {
 
         if (tienePagosIniciales) {
           pagosSheet = sheets[QTAS.sheets.pagos];
-          pagosNextRow = pagosSheet.getLastRow() + 1;
-          pagoHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.pagos] : getHeaders_(pagosSheet);
+            pagoHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.pagos] : getHeaders_(pagosSheet);
         }
       });
 
@@ -143,26 +136,6 @@ function registrarVentaQTAS(payload) {
       const saldo = redondear_(Math.max(totalVenta - pagosPreparados.totalPagado, 0));
       const estadoPago = obtenerEstadoPago_(totalVenta, pagosPreparados.totalPagado, QTAS.status.registro.activo);
       const productosResumen = resumenProductos_(payload.lineas);
-      const ventaRow = filaDesdeHeaders_(ventaHeaders, {
-        Venta_ID: ventaId,
-        Fecha_Venta: fechaVenta,
-        Cliente_ID: cliente.clienteId,
-        Nombre: cliente.nombre,
-        Productos_Resumen: productosResumen,
-        Comentario_Venta: comentarioVenta,
-        Total_Venta: totalVenta,
-        Total_Pagado: pagosPreparados.totalPagado,
-        Saldo: saldo,
-        Estado_Pago: estadoPago,
-        Regla_Distribucion_Venta_ID: snapshotDistribucionVenta.reglaId,
-        Steve_Pct_Venta: snapshotDistribucionVenta.steve,
-        Majo_Pct_Venta: snapshotDistribucionVenta.majo,
-        Mush_Pct_Venta: snapshotDistribucionVenta.mush,
-        Estado_Registro: QTAS.status.registro.activo
-      });
-      const detalleRows = lineasPreparadas.map(item => filaDesdeHeaders_(detalleHeaders, item.row));
-      const pagoRows = pagosPreparados.rows.map(row => filaDesdeHeaders_(pagoHeaders, row));
-
       const ventaObj = {
         Venta_ID: ventaId,
         Fecha_Venta: fechaVenta,
@@ -181,28 +154,21 @@ function registrarVentaQTAS(payload) {
         Estado_Registro: QTAS.status.registro.activo
       };
 
-      medirBloqueRendimientoQTAS_(performance, 'escribirVentas', () => {
-        escribirFilasDesdeFilaQTAS_(ventasSheet, ventasNextRow, [ventaRow]);
-      });
-      medirBloqueRendimientoQTAS_(performance, 'escribirDetalle', () => {
-        escribirFilasDesdeFilaQTAS_(detalleSheet, detalleNextRow, detalleRows);
-      });
-
-      if (pagosPreparados.rows.length) {
-        medirBloqueRendimientoQTAS_(performance, 'escribirPagos', () => {
-          escribirFilasDesdeFilaQTAS_(pagosSheet, pagosNextRow, pagoRows);
-        });
-      }
-
-      medirBloqueRendimientoQTAS_(performance, 'registrarDistribucion', () => {
-        registrarDistribucionVentaNuevaQTAS_(ventaObj, pagosPreparados.rows, {
-          distribucionSheet: distribucionSheet,
-          distribucionHeaders: distribucionHeaders,
-          startRow: distribucionNextRow
-        });
-      });
-
       const detalleVenta = lineasPreparadas.map(item => item.row);
+      const distribucionRows = [construirFilaDistribucionVentaQTAS_(ventaObj)]
+        .concat(pagosPreparados.rows.map(row => construirFilaDistribucionPagoQTAS_(row, ventaObj)));
+      const planes = medirBloqueRendimientoQTAS_(performance, 'planRegistroVenta', () => {
+        const result = [
+          planificarSincronizacionReversibleQTAS_(ventasSheet, ventaHeaders, [], [ventaObj], 'Venta_ID'),
+          planificarSincronizacionReversibleQTAS_(detalleSheet, detalleHeaders, [], detalleVenta, 'Detalle_ID'),
+          planificarSincronizacionReversibleQTAS_(distribucionSheet, distribucionHeaders, [], distribucionRows, 'Distribucion_ID')
+        ];
+        if (pagosPreparados.rows.length) result.push(
+          planificarSincronizacionReversibleQTAS_(pagosSheet, pagoHeaders, [], pagosPreparados.rows, 'Pago_ID'));
+        return result;
+      });
+      medirBloqueRendimientoQTAS_(performance, 'escribirRegistroVenta', () => ejecutarPlanesReversiblesQTAS_(planes));
+
       let analiticaCostos = null;
       let inventario = null;
       let postProceso = null;
@@ -266,6 +232,8 @@ function registrarVentaQTAS(payload) {
         });
       }
 
+      const pendienteCuadre = payload.pendienteCuadre === true
+        ? guardarPendienteCuadreVentaFormularioQTAS_(ss, ventaId, true, ahora) : false;
       let dashboard = null;
       if (payload.devolverDashboard !== false) {
         dashboard = medirBloqueRendimientoQTAS_(performance, 'dashboard', () =>
@@ -283,6 +251,7 @@ function registrarVentaQTAS(payload) {
         totalPagado: pagosPreparados.totalPagado,
         saldo,
         estadoPago,
+        pendienteCuadre,
         estadoEnvio,
         tipoEntrega: payload && payload.pendienteEnvio === true
           ? normalizarTipoEntregaVentaQTAS_(payload && payload.tipoEntrega)
@@ -327,7 +296,6 @@ function registrarPagoPendienteQTAS(payload) {
       let ss;
       let ventasSheet;
       let pagosSheet;
-      let pagosNextRow;
       let ventaHeaders;
       let pagoHeaders;
 
@@ -339,22 +307,24 @@ function registrarPagoPendienteQTAS(payload) {
         ]);
         ventasSheet = sheets[QTAS.sheets.ventas];
         pagosSheet = sheets[QTAS.sheets.pagos];
-        pagosNextRow = pagosSheet.getLastRow() + 1;
         ventaHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.ventas] : getHeaders_(ventasSheet);
         pagoHeaders = usarHeadersEstaticos ? QTAS.schemas[QTAS.sheets.pagos] : getHeaders_(pagosSheet);
       });
 
-      const ventas = medirBloqueRendimientoQTAS_(performance, 'leerVentas', () =>
-        leerObjetosConMeta_(ventasSheet)
-      );
       const ventaId = numero_(payload.ventaId);
-      const venta = ventas.find(row => numero_(row.Venta_ID) === ventaId);
+      const ventas = medirBloqueRendimientoQTAS_(performance, 'leerVentaPorId', () =>
+        leerObjetosPorIdNumericoQTAS_(ventasSheet, 'Venta_ID', ventaId)
+      );
+      if (ventas.length > 1) throw new Error('Venta duplicada. Reconciliar antes de registrar un pago.');
+      const venta = ventas[0];
 
       if (!venta) {
         throw new Error('No se encontro la venta pendiente.');
       }
 
-      const ventaActual = normalizarVentaResumenQTAS_(venta);
+      const pagosAnteriores = medirBloqueRendimientoQTAS_(performance, 'leerPagosPorVenta', () =>
+        leerObjetosPorIdNumericoQTAS_(pagosSheet, 'Venta_ID', ventaId));
+      const ventaActual = validarSaldoContraPagosQTAS_(venta, pagosAnteriores);
 
       if (esRegistroAnulado_(ventaActual.Estado_Registro) || numero_(ventaActual.Saldo) <= 0) {
         throw new Error('La venta seleccionada ya no tiene saldo pendiente.');
@@ -385,7 +355,7 @@ function registrarPagoPendienteQTAS(payload) {
       );
 
       const pagoId = medirBloqueRendimientoQTAS_(performance, 'calcularPagoId', () =>
-        siguientePagoIdVentaQTAS_(pagoSheetRowsQTAS_(pagosSheet), ventaId)
+        siguientePagoIdVentaQTAS_(pagosAnteriores, ventaId)
       );
 
       const fechaPagoMomento = combinarFechaYHora_(fechaPago, ahora);
@@ -402,12 +372,6 @@ function registrarPagoPendienteQTAS(payload) {
         Mush_Pct_Pago: snapshotDistribucionPago.mush,
         Estado_Registro: QTAS.status.registro.activo
       };
-      const pagoRow = filaDesdeHeaders_(pagoHeaders, pagoObj);
-
-      medirBloqueRendimientoQTAS_(performance, 'escribirPago', () => {
-        escribirFilasDesdeFilaQTAS_(pagosSheet, pagosNextRow, [pagoRow]);
-      });
-
       const totalPagadoActualizado = redondear_(numero_(ventaActual.Total_Pagado) + monto);
       const saldoActualizado = redondear_(Math.max(numero_(ventaActual.Total_Venta) - totalPagadoActualizado, 0));
       const ventaActualizada = Object.assign({}, ventaActual, {
@@ -420,12 +384,15 @@ function registrarPagoPendienteQTAS(payload) {
         )
       });
 
-      medirBloqueRendimientoQTAS_(performance, 'actualizarVenta', () => {
-        actualizarFilaObjeto_(ventasSheet, venta.__rowNumber, ventaHeaders, ventaActualizada);
-      });
-      medirBloqueRendimientoQTAS_(performance, 'sincronizarDistribucion', () => {
-        sincronizarDistribucionVentaQTAS_(ventaId);
-      });
+      const ventaDistribucion = completarSnapshotDistribucionVentaFilaQTAS_(ventaActualizada, distributionCache);
+      const pagosDistribucion = pagosAnteriores.map(row => completarSnapshotDistribucionPagoFilaQTAS_(row, distributionCache)).concat([pagoObj]);
+      const distribucionSheet = ss.getSheetByName(QTAS.sheets.distribucionIngresos);
+      const planVenta = planificarSincronizacionReversibleQTAS_(ventasSheet, ventaHeaders, [venta], [ventaDistribucion], 'Venta_ID');
+      const planPago = planificarSincronizacionReversibleQTAS_(pagosSheet, pagoHeaders, pagosAnteriores, pagosDistribucion, 'Pago_ID');
+      const distribucion = medirBloqueRendimientoQTAS_(performance, 'planDistribucion', () =>
+        planDistribucionVentaQTAS_(distribucionSheet, getHeaders_(distribucionSheet), ventaDistribucion, pagosDistribucion));
+      medirBloqueRendimientoQTAS_(performance, 'escribirPagoSaldoDistribucion', () =>
+        ejecutarPlanesReversiblesQTAS_([planPago, planVenta, distribucion.plan]));
 
       let dashboard = null;
       if (payload.devolverDashboard !== false) {
@@ -551,6 +518,7 @@ function encolarPostProcesoVentaQTAS_(payload) {
     pendientes.push({
       spreadsheetId: spreadsheetId,
       ventaId: ventaId,
+      soloCostos: settings.soloCostos === true,
       queuedAt: new Date().toISOString()
     });
     guardarColaPostVentaQTAS_(pendientes);
@@ -574,13 +542,16 @@ function encolarPostProcesoVentaQTAS_(payload) {
   };
 }
 
-function procesarColaPostVentaQTAS() {
+function procesarColaPostVentaQTAS(event) {
+  // Un trigger de una sola ejecucion no puede contar como el siguiente.
+  retirarTriggerPostProcesoConsumidoQTAS_(event, QTAS_POST_VENTA_TRIGGER);
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(250)) {
+    const reintento = event && event.triggerUid ? programarColaPostVentaQTAS_() : null;
     return {
       ok: true,
       deferred: true,
-      reason: 'Hay otra operacion registrando datos.'
+      reason: 'Hay otra operacion registrando datos.', retryScheduled: Boolean(reintento && reintento.scheduled)
     };
   }
 
@@ -614,8 +585,9 @@ function procesarColaPostVentaQTAS() {
         index[numero_(item.ventaId)] = true;
         return index;
       }, {});
-      const detalleRows = leerObjetos_(detalleSheet).filter(row => ventaIds[numero_(row.Venta_ID)]);
-      const resultado = procesarPostVentaDetalleQTAS_(ss, detalleRows, new Date());
+      const detalleRows = leerObjetos_(detalleSheet).filter(row => ventaIds[numero_(row.Venta_ID)] && !esRegistroAnulado_(row.Estado_Registro));
+      const idsInventario = new Set(ventas.filter(item => item.soloCostos !== true).map(item => numero_(item.ventaId)));
+      const resultado = procesarPostVentaDetalleQTAS_(ss, detalleRows, new Date(), { detalleInventario: detalleRows.filter(row => idsInventario.has(numero_(row.Venta_ID))) });
       const completado = resultado.analiticaCostos.ok && resultado.inventario.ok;
       if (!completado) {
         ventas.forEach(item => reintentos.push(item));
@@ -630,6 +602,7 @@ function procesarColaPostVentaQTAS() {
       });
     });
 
+    SpreadsheetApp.flush();
     const pendientesSiguientes = reintentos.concat(restantes);
     guardarColaPostVentaQTAS_(pendientesSiguientes);
     if (pendientesSiguientes.length) programarColaPostVentaQTAS_();
@@ -653,7 +626,7 @@ function procesarColaPostVentaQTAS() {
   }
 }
 
-function procesarPostVentaDetalleQTAS_(ss, detalleRows, ahora) {
+function procesarPostVentaDetalleQTAS_(ss, detalleRows, ahora, options) {
   let analiticaCostos;
   let inventario;
 
@@ -673,10 +646,11 @@ function procesarPostVentaDetalleQTAS_(ss, detalleRows, ahora) {
   }
 
   try {
-    inventario = sincronizarInventarioDesdeVentaQTAS_({
+    const detalleInventario = options && options.detalleInventario || detalleRows;
+    inventario = detalleInventario.length ? sincronizarInventarioDesdeVentaQTAS_({
       ss: ss,
-      detalleRows: detalleRows
-    });
+      detalleRows: detalleInventario
+    }) : { ok: true, skipped: true, movimientos: 0 };
   } catch (error) {
     Logger.log(`No se pudo sincronizar inventario desde venta: ${error.message}`);
     inventario = {
@@ -730,7 +704,7 @@ function programarColaPostVentaQTAS_() {
 
     ScriptApp.newTrigger(QTAS_POST_VENTA_TRIGGER)
       .timeBased()
-      .after(15 * 1000)
+      .after(60 * 1000)
       .create();
     return {
       scheduled: true,
@@ -1042,11 +1016,11 @@ function upsertEstadoEnvioVentaQTAS_(context) {
   return actualizado;
 }
 
-function construirEnviosPendientesQTAS_(estado) {
+function construirEnviosPendientesQTAS_(estado, seguimientos) {
   const source = estado || construirEstadoVentasQTAS_();
   const mapaEnvios = {};
 
-  leerEstadosEnvioVentasQTAS_().forEach(row => {
+  (seguimientos || leerEstadosEnvioVentasQTAS_()).forEach(row => {
     const ventaId = numero_(row.Venta_ID);
     const estadoEnvio = normalizarEstadoEnvioVentaQTAS_(row.Estado_Envio);
     if (ventaId <= 0 || estadoEnvio !== QTAS.status.envio.pendiente) return;
@@ -1229,9 +1203,10 @@ function upsertEstadoCuadreVentaQTAS_(context) {
   return actualizado;
 }
 
-function construirCuadresPendientesQTAS_(estado, ss) {
+function construirCuadresPendientesQTAS_(estado, ss, options) {
   const source = estado || construirEstadoVentasQTAS_();
-  const pagos = leerObjetos_((ss || SpreadsheetApp.getActive()).getSheetByName(QTAS.sheets.pagos))
+  const settings = options || {};
+  const pagos = (settings.pagos || leerObjetos_((ss || SpreadsheetApp.getActive()).getSheetByName(QTAS.sheets.pagos)))
     .filter(row => !esRegistroAnulado_(row.Estado_Registro));
   const pagosPorVenta = pagos.reduce((acc, pago) => {
     const ventaId = numero_(pago.Venta_ID);
@@ -1240,7 +1215,7 @@ function construirCuadresPendientesQTAS_(estado, ss) {
     acc[ventaId].push(pago);
     return acc;
   }, {});
-  const seguimientos = leerEstadosEnvioVentasQTAS_(ss);
+  const seguimientos = settings.seguimientos || leerEstadosEnvioVentasQTAS_(ss);
   const cuadrePorVenta = seguimientos.reduce((acc, row) => {
     const ventaId = numero_(row.Venta_ID);
     if (ventaId > 0 && normalizarEstadoCuadreVentaQTAS_(row.Estado_Cuadre) === QTAS.status.cuadre.pendiente) {
@@ -1363,12 +1338,12 @@ function ventasRecientesDesdeEstadoQTAS_(estado) {
     }));
 }
 
-function listarVentasRecientesDirectasQTAS_(spreadsheet) {
+function listarVentasRecientesDirectasQTAS_(spreadsheet, ventas) {
   const ss = spreadsheet || SpreadsheetApp.getActive();
   const sheet = ss.getSheetByName(QTAS.sheets.ventas);
   if (!sheet) return [];
 
-  return leerObjetos_(sheet)
+  return (ventas || leerObjetos_(sheet))
     .filter(row => texto_(row.Venta_ID) && !esRegistroAnulado_(row.Estado_Registro))
     .sort((a, b) => {
       const fechaA = valorFechaVentaCanonicaQTAS_(a, new Date());
@@ -1390,12 +1365,13 @@ function listarVentasRecientesDirectasQTAS_(spreadsheet) {
     }));
 }
 
-function construirEstadoVentasQTAS_() {
-  const ss = SpreadsheetApp.getActive();
+function construirEstadoVentasQTAS_(options) {
+  const settings = options || {};
+  const ss = settings.ss || SpreadsheetApp.getActive();
   const ventasSheet = ss.getSheetByName(QTAS.sheets.ventas);
   const pagosSheet = ss.getSheetByName(QTAS.sheets.pagos);
-  const ventas = leerObjetos_(ventasSheet);
-  const pagos = leerObjetos_(pagosSheet).filter(row => !esRegistroAnulado_(row.Estado_Registro));
+  const ventas = settings.ventas || leerObjetos_(ventasSheet);
+  const pagos = (settings.pagos || leerObjetos_(pagosSheet)).filter(row => !esRegistroAnulado_(row.Estado_Registro));
   const pagosPorVenta = {};
 
   pagos.forEach(pago => {
@@ -1672,12 +1648,37 @@ function pagoSheetRowsQTAS_(sheet) {
 }
 
 function siguientePagoIdVentaQTAS_(pagos, ventaId) {
-  const correlativo = pagos.filter(row => numero_(row.Venta_ID) === numero_(ventaId)).length + 1;
-  return siguientePagoIdVentaSimpleQTAS_(ventaId, correlativo);
+  const prefix = `P-${String(ventaId).padStart(6, '0')}-`;
+  const existentes = pagos.filter(row => numero_(row.Venta_ID) === numero_(ventaId));
+  const max = existentes.reduce((value, row) => {
+    const id = texto_(row.Pago_ID);
+    const suffix = id.startsWith(prefix) ? id.slice(prefix.length) : '';
+    return /^\d+$/.test(suffix) ? Math.max(value, Number(suffix)) : value;
+  }, existentes.length);
+  return siguientePagoIdVentaSimpleQTAS_(ventaId, max + 1);
 }
 
 function siguientePagoIdVentaSimpleQTAS_(ventaId, correlativo) {
   return `P-${String(ventaId).padStart(6, '0')}-${String(correlativo).padStart(2, '0')}`;
+}
+
+// Si una escritura previa quedo incompleta, bloquear nuevos cobros en vez
+// de confiar en una cabecera desactualizada o sumar el pago dos veces.
+function validarSaldoContraPagosQTAS_(venta, pagos) {
+  const ids = new Set();
+  let total = 0;
+  (pagos || []).forEach(row => {
+    const id = texto_(row.Pago_ID);
+    if (!id || ids.has(id)) throw new Error('Pagos con identificadores faltantes o duplicados. Reconciliar la venta.');
+    ids.add(id);
+    if (!esRegistroAnulado_(row.Estado_Registro)) total += numero_(row.Monto_Pago);
+  });
+  const resumen = normalizarVentaResumenQTAS_(venta);
+  if (Math.abs(redondear_(total) - resumen.Total_Pagado) > 0.009 ||
+      Math.abs(numero_(venta.Saldo) - resumen.Saldo) > 0.009) {
+    throw new Error('El saldo no coincide con los pagos registrados. Reconciliar la venta antes de registrar otro pago.');
+  }
+  return resumen;
 }
 
 function normalizarVentaResumenQTAS_(venta) {
@@ -1699,4 +1700,23 @@ function normalizarVentaResumenQTAS_(venta) {
     Estado_Pago: obtenerEstadoPago_(totalVenta, totalPagado, estadoRegistro),
     Estado_Registro: estadoRegistro
   });
+}
+
+function leerCuadreVentaFormularioQTAS_(ss, id) {
+  const sheet = obtenerHojaVentasEnvioQTAS_(ss, { create: false, validate: true });
+  if (!sheet) return null;
+  const rows = leerObjetosPorIdNumericoQTAS_(sheet, 'Venta_ID', id);
+  if (rows.length > 1) throw new Error('Seguimiento de venta duplicado.');
+  return rows[0] || null;
+}
+
+function guardarPendienteCuadreVentaFormularioQTAS_(ss, id, solicitado, ahora) {
+  const existente = leerCuadreVentaFormularioQTAS_(ss, id);
+  if (existente && normalizarEstadoCuadreVentaQTAS_(existente.Estado_Cuadre) === QTAS.status.cuadre.pendiente) return true;
+  // Solo Resolver certifica el cuadre. Desmarcar en el formulario no lo cierra.
+  if (solicitado !== true) return false;
+  const sheet = obtenerHojaVentasEnvioQTAS_(ss, { create: true, validate: true });
+  upsertEstadoCuadreVentaQTAS_({ ss: ss, sheet: sheet, rows: existente ? [existente] : [], ventaId: id,
+    estadoCuadre: QTAS.status.cuadre.pendiente, comentarioCuadre: 'Marcado desde el formulario', ahora: ahora || new Date() });
+  return true;
 }

@@ -36,7 +36,7 @@ function getHeaders_(sheet) {
   const lastColumn = sheet.getLastColumn();
   if (lastColumn < 1) return [];
 
-  const cacheKey = `${sheet.getSheetId()}:${lastColumn}`;
+  const cacheKey = `${sheet.getParent().getId()}:${sheet.getSheetId()}:${lastColumn}`;
   const cached = obtenerCacheEjecucionQTAS_('headers')[cacheKey];
   if (cached) return cached.slice();
 
@@ -81,6 +81,40 @@ function leerObjetosConMeta_(sheet) {
       return obj;
     })
     .filter(Boolean);
+}
+
+
+// Buscar por ID numerico sin descargar todas las columnas del historial.
+// Con muchas coincidencias dispersas es mas barato una sola lectura completa.
+function leerObjetosPorIdNumericoQTAS_(sheet, idHeader, id) {
+  const headers = getHeaders_(sheet);
+  const col = headers.indexOf(idHeader) + 1;
+  const lastRow = sheet ? sheet.getLastRow() : 0;
+  if (!col || lastRow < 2) return [];
+  const matches = value => numero_(value) === numero_(id);
+  const ids = sheet.getRange(2, col, lastRow - 1, 1).getValues();
+  const groups = [];
+  ids.forEach((row, index) => {
+    if (!matches(row[0])) return;
+    const rowNumber = index + 2;
+    const previous = groups[groups.length - 1];
+    if (previous && previous.start + previous.length === rowNumber) previous.length++;
+    else groups.push({ start: rowNumber, length: 1 });
+  });
+  if (groups.length > 4) {
+    return leerObjetosConMeta_(sheet).filter(row => matches(row[idHeader]));
+  }
+  const result = [];
+  groups.forEach(group => {
+    const values = sheet.getRange(group.start, 1, group.length, headers.length).getValues();
+    values.forEach((row, index) => {
+      if (!matches(row[col - 1])) throw new Error('El registro cambio durante la consulta. Intenta de nuevo.');
+      const obj = { __rowNumber: group.start + index };
+      headers.forEach((header, headerIndex) => { obj[header] = row[headerIndex]; });
+      result.push(obj);
+    });
+  });
+  return result;
 }
 
 function filaDesdeHeaders_(headers, obj) {
@@ -169,6 +203,174 @@ function ejecutarEliminacionFilasQTAS_(plan) {
   return plan.count;
 }
 
+// Sincronizar exclusivamente el subconjunto identificado por el llamador.
+// Validar todo el plan antes de escribir. Mantener las filas supervivientes
+// y sus formulas; solo retirar identificadores que ya no pertenecen al conjunto.
+function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, idHeader, options) {
+  const reversible = Boolean(options && options.reversible);
+  const keyHeaders = Array.isArray(idHeader) ? idHeader : [idHeader];
+  if (!sheet || !keyHeaders.length || keyHeaders.some(header => !headers.includes(header))) throw new Error('Falta el identificador de la sincronizacion.');
+  const keyOf = row => {
+    const values = keyHeaders.map(header => texto_(row[header]));
+    return values.every(Boolean) ? (values.length === 1 ? values[0] : JSON.stringify(values)) : '';
+  };
+  const existentes = new Map();
+  (anteriores || []).forEach(row => {
+    const id = keyOf(row);
+    if (!id || existentes.has(id)) throw new Error('Identificador previo faltante o duplicado: ' + idHeader);
+    existentes.set(id, row);
+  });
+  const ids = new Set();
+  const cambios = [];
+  const inserts = [];
+  const newIds = [];
+  (nuevas || []).forEach(row => {
+    const id = keyOf(row);
+    if (!id || ids.has(id)) throw new Error('Identificador nuevo faltante o duplicado: ' + idHeader);
+    ids.add(id);
+    const anterior = existentes.get(id);
+    if (!anterior) {
+      inserts.push(filaDesdeHeaders_(headers, row));
+      newIds.push(id);
+      return;
+    }
+    const before = headers.map(header => anterior[header] == null ? '' : anterior[header]);
+    const comparable = filaDesdeHeaders_(headers, anterior);
+    const after = filaDesdeHeaders_(headers, Object.assign({}, anterior, row));
+    const indices = headers.map((header, i) => i).filter(i => JSON.stringify(comparable[i]) !== JSON.stringify(after[i]));
+    if (!indices.length) return;
+    // Los planes reversibles comprueban los destinos una sola vez antes de escribir.
+    // Los destructivos conservan el preflight completo.
+    if (!reversible) {
+      const range = sheet.getRange(anterior.__rowNumber, 1, 1, headers.length);
+      if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(before)) throw new Error('La fila cambio durante la sincronizacion.');
+      const formulas = range.getFormulas()[0];
+      if (indices.some(i => formulas[i])) throw new Error('No se modifica una celda con formula.');
+    }
+    if (indices.some(i => typeof after[i] === 'string' && after[i].startsWith('='))) throw new Error('No se admiten formulas como datos.');
+    cambios.push({ row: anterior.__rowNumber, before, after, indices });
+  });
+  if (newIds.length && sheet.getLastRow() > 1) {
+    const lastRow = sheet.getLastRow();
+    const columns = keyHeaders.map(header => sheet.getRange(2, headers.indexOf(header) + 1, lastRow - 1, 1).getValues());
+    const occupied = new Set(columns[0].map((_, index) => keyOf(Object.fromEntries(keyHeaders.map((header, col) => [header, columns[col][index][0]])))));
+    if (newIds.some(id => occupied.has(id))) throw new Error('El identificador nuevo ya existe fuera del conjunto a sincronizar.');
+  }
+  const retiradas = (anteriores || []).filter(row => !ids.has(keyOf(row)));
+  if (reversible && retiradas.length) throw new Error('Plan reversible no admite borrados fisicos.');
+  const eliminar = retiradas.length ? planificarEliminacionFilasQTAS_(sheet, headers, retiradas) :
+    { sheet, columns: headers.length, groups: [], count: 0 };
+  retiradas.forEach(row => {
+    if (sheet.getRange(row.__rowNumber, 1, 1, headers.length).getFormulas()[0].some(Boolean)) {
+      throw new Error('No se elimina una fila con formulas.');
+    }
+  });
+  if (inserts.some(row => row.some(value => typeof value === 'string' && value.startsWith('=')))) throw new Error('No se admiten formulas como datos.');
+  return { sheet, headers, cambios, inserts, eliminar };
+}
+
+function planificarSincronizacionReversibleQTAS_(sheet, headers, anteriores, nuevas, idHeader) {
+  return planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, idHeader, { reversible: true });
+}
+
+function validarPlanSincronizacionQTAS_(plan) {
+  // Revalidar antes de escribir, incluso si el plan se preparo junto con otros.
+  plan.cambios.forEach(change => {
+    const range = plan.sheet.getRange(change.row, 1, 1, plan.headers.length);
+    const formulas = range.getFormulas()[0];
+    if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(change.before) ||
+        change.indices.some(i => formulas[i])) throw new Error('La fila cambio antes de escribir.');
+  });
+  plan.eliminar.groups.forEach(group => {
+    const range = plan.sheet.getRange(group.startRow, 1, group.values.length, plan.headers.length);
+    if (JSON.stringify(range.getValues()) !== JSON.stringify(group.values) || range.getFormulas().some(row => row.some(Boolean))) {
+      throw new Error('La fila a retirar cambio antes de escribir.');
+    }
+  });
+}
+
+function rangosCambiosSincronizacionQTAS_(plan) {
+  const cambios = [];
+  plan.cambios.forEach(change => {
+    let group = [];
+    const agregar = () => {
+      if (group.length) cambios.push({
+        range: plan.sheet.getRange(change.row, group[0] + 1, 1, group.length),
+        before: [group.map(i => change.before[i])],
+        after: [group.map(i => change.after[i])]
+      });
+      group = [];
+    };
+    change.indices.forEach(i => {
+      if (group.length && i !== group[group.length - 1] + 1) agregar();
+      group.push(i);
+    });
+    agregar();
+  });
+  return cambios;
+}
+
+// Solo planes sin borrados fisicos, con el lock del llamador.
+// Recuperacion localizada para excepciones capturables, no transaccion ACID.
+function ejecutarPlanesReversiblesQTAS_(planes) {
+  const cambios = [];
+  const hojas = new Set();
+  planes.forEach(plan => {
+    if (plan.eliminar.count || hojas.has(plan.sheet)) throw new Error('Plan no reversible o hoja repetida.');
+    hojas.add(plan.sheet);
+    validarPlanSincronizacionQTAS_(plan);
+    cambios.push(...rangosCambiosSincronizacionQTAS_(plan));
+    if (plan.inserts.length) {
+      const range = plan.sheet.getRange(plan.sheet.getLastRow() + 1, 1, plan.inserts.length, plan.headers.length);
+      cambios.push({ range, before: plan.inserts.map(row => row.map(() => '')), after: plan.inserts });
+    }
+  });
+  const igual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  // Las filas existentes ya se comprobaron completas. Los append se ubican
+  // despues de getLastRow(), que incluye formulas. Evitar una segunda lectura
+  // por cada rango en el camino exitoso; el rollback si verifica sus destinos.
+  const intentados = [];
+  try {
+    cambios.forEach(change => {
+      intentados.push(change);
+      change.range.setValues(change.after);
+    });
+    if (intentados.length) SpreadsheetApp.flush();
+  } catch (error) {
+    let recuperado = true;
+    intentados.reverse().forEach(change => {
+      try {
+        const current = change.range.getValues();
+        if (change.range.getFormulas().some(row => row.some(Boolean))) { recuperado = false; return; }
+        if (igual(current, change.before)) return;
+        if (!igual(current, change.after) ||
+            change.before.some(row => row.some(value => typeof value === 'string' && value.startsWith('=')))) {
+          recuperado = false; return;
+        }
+        change.range.setValues(change.before);
+      } catch (rollbackError) { recuperado = false; }
+    });
+    try {
+      SpreadsheetApp.flush();
+      intentados.forEach(change => {
+        if (!igual(change.range.getValues(), change.before) ||
+            change.range.getFormulas().some(row => row.some(Boolean))) recuperado = false;
+      });
+    } catch (rollbackError) { recuperado = false; }
+    if (!recuperado) throw new Error('No se pudo confirmar la recuperacion de la escritura. Revisa los registros antes de reintentar.');
+    throw error;
+  }
+  return planes.map(plan => ({ inserted: plan.inserts.length, updated: plan.cambios.length, stale: 0 }));
+}
+
+function ejecutarSincronizacionPorIdQTAS_(plan) {
+  validarPlanSincronizacionQTAS_(plan);
+  rangosCambiosSincronizacionQTAS_(plan).forEach(change => change.range.setValues(change.after));
+  if (plan.inserts.length) escribirFilas_(plan.sheet, plan.inserts);
+  if (plan.eliminar.count) ejecutarEliminacionFilasQTAS_(plan.eliminar);
+  return { inserted: plan.inserts.length, updated: plan.cambios.length, stale: plan.eliminar.count };
+}
+
 function reemplazarObjetos_(sheet, headers, objects) {
   if (!sheet || !headers || !headers.length) return;
 
@@ -211,7 +413,7 @@ function obtenerCacheEjecucionQTAS_(bucket) {
 function limpiarCacheHeadersHojaQTAS_(sheet) {
   if (!sheet) return;
 
-  const prefix = `${sheet.getSheetId()}:`;
+  const prefix = `${sheet.getParent().getId()}:${sheet.getSheetId()}:`;
   const headersCache = obtenerCacheEjecucionQTAS_('headers');
   Object.keys(headersCache).forEach(key => {
     if (key.indexOf(prefix) === 0) {
@@ -307,6 +509,7 @@ function obtenerHojasPorNombreQTAS_(ss, sheetNames) {
 
 function esHojaOpcionalQTAS_(sheetName) {
   const optionalSheets = [
+    QTAS.sheets.comprasCuadre,
     QTAS.sheets.ventasEnvio,
     QTAS.sheets.costoProductoCalculado,
     QTAS.sheets.ventaDetalleCostosCalculado,
@@ -497,25 +700,7 @@ function actualizarFilaObjeto_(sheet, rowNumber, headers, obj) {
 }
 
 function siguienteIdNumerico_(sheet, headerName) {
-  const headers = getHeaders_(sheet);
-  const col = headers.indexOf(headerName) + 1;
-  const lastRow = sheet ? sheet.getLastRow() : 0;
-
-  if (!col || lastRow < 2) return 1;
-
-  const ultimoValor = numero_(sheet.getRange(lastRow, col).getValue());
-  if (ultimoValor > 0) {
-    return ultimoValor + 1;
-  }
-
-  const values = sheet
-    .getRange(2, col, lastRow - 1, 1)
-    .getValues()
-    .flat()
-    .map(numero_)
-    .filter(n => n > 0);
-
-  return values.length ? Math.max.apply(null, values) + 1 : 1;
+  return maximoIdNumericoHojaQTAS_(sheet, headerName) + 1;
 }
 
 function siguienteIdConPrefijo_(sheet, headerName, prefix, padLength) {
@@ -523,28 +708,14 @@ function siguienteIdConPrefijo_(sheet, headerName, prefix, padLength) {
   const col = headers.indexOf(headerName) + 1;
   const size = padLength || 6;
   const lastRow = sheet ? sheet.getLastRow() : 0;
-
-  if (!col || lastRow < 2) {
-    return prefix + String(1).padStart(size, '0');
-  }
-
-  const ultimoValor = texto_(sheet.getRange(lastRow, col).getValue());
-  const ultimoMatch = ultimoValor.match(/(\d+)$/);
-  if (ultimoMatch) {
-    return prefix + String(Number(ultimoMatch[1]) + 1).padStart(size, '0');
-  }
-
-  const maxValue = sheet
-    .getRange(2, col, lastRow - 1, 1)
-    .getValues()
-    .flat()
-    .map(texto_)
-    .map(value => {
-      const match = value.match(/(\d+)$/);
-      return match ? Number(match[1]) : 0;
-    })
-    .reduce((max, value) => Math.max(max, value), 0);
-
+  if (!col) throw new Error('Falta columna de identificadores: ' + headerName);
+  const maxValue = lastRow < 2 ? 0 : sheet
+    .getRange(2, col, lastRow - 1, 1).getValues()
+    .reduce((max, row) => {
+      const id = texto_(row[0]);
+      const suffix = id.startsWith(prefix) ? id.slice(prefix.length) : '';
+      return /^\d+$/.test(suffix) ? Math.max(max, Number(suffix)) : max;
+    }, 0);
   return prefix + String(maxValue + 1).padStart(size, '0');
 }
 
@@ -594,7 +765,8 @@ function maximoIdNumericoHojaQTAS_(sheet, headerName) {
   const col = headers.indexOf(headerName) + 1;
   const lastRow = sheet ? sheet.getLastRow() : 0;
 
-  if (!col || lastRow < 2) return 0;
+  if (!col) throw new Error('Falta columna de identificadores: ' + headerName);
+  if (lastRow < 2) return 0;
 
   return sheet
     .getRange(2, col, lastRow - 1, 1)
@@ -623,6 +795,20 @@ function resincronizarIdNumericoPersistenteQTAS_(sequenceKey, sheet, headerName)
     sequenceKey,
     maximoIdNumericoHojaQTAS_(sheet, headerName)
   );
+}
+
+// Los triggers .after() son de una sola ejecucion. Retirar exclusivamente
+// el que invoco el worker, no los triggers de otros trabajos ni del backup.
+function retirarTriggerPostProcesoConsumidoQTAS_(event, handler) {
+  if (!event || !event.triggerUid) return;
+  try {
+    const id = String(event.triggerUid);
+    const trigger = ScriptApp.getProjectTriggers().find(row =>
+      row.getHandlerFunction() === handler && String(row.getUniqueId()) === id);
+    if (trigger) ScriptApp.deleteTrigger(trigger);
+  } catch (error) {
+    Logger.log('No se pudo retirar el trigger de postproceso: ' + error.message);
+  }
 }
 
 function withScriptLock_(label, fn, performance) {

@@ -9,8 +9,9 @@ function getCatalogoComprasQTAS() {
     .map(row => row.medioPago);
 
   const costosVigentes = listarCostosVigentesQTAS_();
-  const comprasRecientes = listarComprasRecientesQTAS_();
-  const proveedores = leerObjetos_(ss.getSheetByName(QTAS.sheets.compras))
+  const compras = leerObjetos_(ss.getSheetByName(QTAS.sheets.compras));
+  const comprasRecientes = listarComprasRecientesQTAS_(compras);
+  const proveedores = compras
     .map(row => texto_(row.Proveedor))
     .filter(Boolean)
     .filter((value, index, array) => array.indexOf(value) === index)
@@ -24,14 +25,23 @@ function getCatalogoComprasQTAS() {
     itemsSugeridos: construirItemsSugeridosComprasQTAS_(productos, costosVigentes, { ss: ss }),
     costosVigentes: costosVigentes,
     comprasRecientes: comprasRecientes,
+    cuadresComprasPendientes: construirCuadresComprasPendientesQTAS_(ss, compras),
     proveedores: proveedores
   };
 }
 
 function registrarCompraQTAS(payload) {
-  return withScriptLock_('registrar compra', () => {
-    asegurarModeloOperativoQTAS_();
+  const performance = crearPerfilRendimientoQTAS_('registrarCompraQTAS');
+  try {
+    return withScriptLock_('registrar compra', () => {
     validarCompraQTAS_(payload);
+    // Registrar no es reparar el modelo. No sembrar datos ni reformatear hojas.
+    medirBloqueRendimientoQTAS_(performance, 'validarModelo', () => validarModeloSoloLecturaQTAS_({
+      sheetNames: [QTAS.sheets.compras, QTAS.sheets.compraDetalle, QTAS.sheets.costosReferencia,
+        QTAS.sheets.productos, QTAS.sheets.productoComponentes, QTAS.sheets.productoReglasCosto,
+        QTAS.sheets.compraOrigenesFondos, QTAS.sheets.origenesFondosReglas],
+      validarConfig: true
+    }));
     const procesarPostCompraSincrono = Boolean(payload && payload.procesarPostCompraSincrono === true);
 
     const mediosActivos = leerMediosPagoConfiguradosQTAS_()
@@ -48,9 +58,12 @@ function registrarCompraQTAS(payload) {
     const detalleSheet = ss.getSheetByName(QTAS.sheets.compraDetalle);
     const comprasHeaders = getHeaders_(comprasSheet);
     const detalleHeaders = getHeaders_(detalleSheet);
-
-    const compraId = siguienteIdNumerico_(comprasSheet, 'Compra_ID');
+    const origenRef = resolverHojaCanonicaOperativaQTAS_(ss, QTAS.sheets.compraOrigenesFondos);
+    if (!origenRef.ok) throw new Error(origenRef.reason + ' Ejecuta Crear / reparar modelo.');
+    const compraId = maximoIdNumericoHojaQTAS_(comprasSheet, 'Compra_ID') + 1;
     const ahora = new Date();
+    hojaCuadreComprasQTAS_(ss, payload.pendienteCuadre === true);
+    leerCuadreCompraQTAS_(ss, compraId);
     const fechaCompraBase = resolverFechaOperacion_(payload.fechaCompra, ahora);
     const fechaCompra = combinarFechaYHora_(fechaCompraBase, ahora);
     const proveedor = texto_(payload.proveedor);
@@ -84,7 +97,7 @@ function registrarCompraQTAS(payload) {
       comentarioCompra: comentarioCompra
     });
 
-    escribirFilas_(comprasSheet, [filaDesdeHeaders_(comprasHeaders, {
+    const compraObj = {
       Compra_ID: compraId,
       Fecha_Compra: fechaCompra,
       Proveedor: proveedor,
@@ -93,33 +106,33 @@ function registrarCompraQTAS(payload) {
       Medio_Pago: medioPago,
       Comentario_Compra: comentarioCompra,
       Estado_Registro: QTAS.status.registro.activo
-    })]);
+    };
+    const planes = medirBloqueRendimientoQTAS_(performance, 'planRegistroCompra', () => [
+      planificarSincronizacionReversibleQTAS_(comprasSheet, comprasHeaders, [], [compraObj], 'Compra_ID'),
+      planificarSincronizacionReversibleQTAS_(detalleSheet, detalleHeaders, [], lineasPreparadas, 'Compra_Detalle_ID'),
+      planificarSincronizacionReversibleQTAS_(origenRef.sheet, origenRef.headers, [], origenesFondosCompra.rows, 'Compra_Origen_ID')
+    ]);
+    medirBloqueRendimientoQTAS_(performance, 'escribirRegistroCompra', () => ejecutarPlanesReversiblesQTAS_(planes));
+    const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, true, ahora);
 
-    escribirFilas_(
-      detalleSheet,
-      lineasPreparadas.map(row => filaDesdeHeaders_(detalleHeaders, row))
-    );
-
-    registrarOrigenesFondosCompraQTAS_(origenesFondosCompra);
-
-    const costosActualizados = actualizarCostosDesdeCompraQTAS_({
+    const costosActualizados = medirBloqueRendimientoQTAS_(performance, 'actualizarCostosReferencia', () => actualizarCostosDesdeCompraQTAS_({
       compraId: compraId,
       proveedor: proveedor,
       fechaCompra: fechaCompraBase,
       lineas: lineasPreparadas
-    });
+    }));
     let inventario;
     let costoProductoCalculado;
     let postProceso;
 
     if (procesarPostCompraSincrono) {
-      const resultado = procesarPostCompraDetalleQTAS_(ss, [compraId], ahora);
+      const resultado = medirBloqueRendimientoQTAS_(performance, 'postCompraSincrono', () => procesarPostCompraDetalleQTAS_(ss, [compraId], ahora, { detalleRows: lineasPreparadas }));
       inventario = resultado.inventario;
       costoProductoCalculado = resultado.costoProductoCalculado;
-      postProceso = {
-        queued: false,
-        processed: true
-      };
+      postProceso = inventario.ok && costoProductoCalculado.ok ? {
+        queued: false, processed: true
+      } : encolarPostProcesoCompraQTAS_({ spreadsheetId: ss.getId(), compraId: compraId,
+        programar: payload.programarPostCompra !== false });
     } else {
       postProceso = encolarPostProcesoCompraQTAS_({
         spreadsheetId: ss.getId(),
@@ -145,6 +158,7 @@ function registrarCompraQTAS(payload) {
     return {
       ok: true,
       compraId: compraId,
+      pendienteCuadre: pendienteCuadre,
       totalCompra: totalCompra,
       lineas: lineasPreparadas.length,
       costosActualizados: costosActualizados,
@@ -162,9 +176,14 @@ function registrarCompraQTAS(payload) {
         Comentario_Compra: comentarioCompra
       }, construirResumenFondosCompraDesdeFilasQTAS_(origenesFondosCompra.rows)),
       costoProductoCalculado: costoProductoCalculado,
-      postProceso: postProceso
+      postProceso: postProceso,
+      performance: finalizarPerfilRendimientoQTAS_(performance, { compraId: compraId })
     };
-  });
+    }, performance);
+  } catch (error) {
+    finalizarPerfilRendimientoQTAS_(performance, { error: error.message });
+    throw error;
+  }
 }
 
 const QTAS_POST_COMPRA_QUEUE_KEY = 'QTAS_POST_COMPRA_QUEUE_V1';
@@ -186,15 +205,19 @@ function encolarPostProcesoCompraQTAS_(payload) {
   }
 
   const pendientes = leerColaPostCompraQTAS_();
-  const existe = pendientes.some(item =>
+  const existe = pendientes.find(item =>
     texto_(item.spreadsheetId) === spreadsheetId && numero_(item.compraId) === compraId
   );
   if (!existe) {
     pendientes.push({
       spreadsheetId: spreadsheetId,
       compraId: compraId,
+      forzarCostos: settings.forzarCostos === true,
       queuedAt: new Date().toISOString()
     });
+    guardarColaPostCompraQTAS_(pendientes);
+  } else if (settings.forzarCostos === true && existe.forzarCostos !== true) {
+    existe.forzarCostos = true;
     guardarColaPostCompraQTAS_(pendientes);
   }
 
@@ -251,98 +274,57 @@ function conciliarMovimientosComprasQTAS(payload) {
   });
 }
 
-function procesarColaPostCompraQTAS() {
+function procesarColaPostCompraQTAS(event) {
+  // Un trigger de una sola ejecucion no puede contar como el siguiente.
+  retirarTriggerPostProcesoConsumidoQTAS_(event, QTAS_POST_COMPRA_TRIGGER);
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(250)) {
-    return {
-      ok: true,
-      deferred: true,
-      reason: 'Hay otra operacion registrando datos.'
-    };
+    const reintento = event && event.triggerUid ? programarColaPostCompraQTAS_() : null;
+    return { ok: true, deferred: true, reason: 'Hay otra operacion registrando datos.', retryScheduled: Boolean(reintento && reintento.scheduled) };
   }
-
-  let lote = [];
   try {
+    // Igual que postventa: serializar escrituras al ledger y al snapshot.
+    // Mantener los trabajos en cola hasta confirmar que se completaron.
     const properties = PropertiesService.getScriptProperties();
     const procesandoDesde = texto_(properties.getProperty(QTAS_POST_COMPRA_PROCESSING_KEY));
-    const procesandoDesdeMs = procesandoDesde ? new Date(procesandoDesde).getTime() : 0;
-    const procesoVigente = procesandoDesdeMs &&
-      new Date().getTime() - procesandoDesdeMs < QTAS_POST_COMPRA_PROCESSING_MAX_MS;
-    if (procesoVigente) {
-      return {
-        ok: true,
-        deferred: true,
-        reason: 'Ya hay un postproceso de compra en curso.'
-      };
+    if (procesandoDesde && Date.now() - new Date(procesandoDesde).getTime() < QTAS_POST_COMPRA_PROCESSING_MAX_MS) {
+      const reintento = programarColaPostCompraQTAS_();
+      return { ok: true, deferred: true, retryScheduled: reintento.scheduled, reason: 'Hay un postproceso previo en curso.' };
     }
     if (procesandoDesde) properties.deleteProperty(QTAS_POST_COMPRA_PROCESSING_KEY);
     const pendientes = leerColaPostCompraQTAS_();
     if (!pendientes.length) return { ok: true, processed: 0, pending: 0 };
-
-    lote = pendientes.slice(0, QTAS_POST_COMPRA_MAX_COMPRAS_POR_EJECUCION);
+    const lote = pendientes.slice(0, QTAS_POST_COMPRA_MAX_COMPRAS_POR_EJECUCION);
     const restantes = pendientes.slice(QTAS_POST_COMPRA_MAX_COMPRAS_POR_EJECUCION);
-    properties.setProperty(QTAS_POST_COMPRA_PROCESSING_KEY, new Date().toISOString());
-    guardarColaPostCompraQTAS_(restantes);
-  } finally {
-    lock.releaseLock();
-  }
-
-  try {
     const porLibro = lote.reduce((index, item) => {
       const spreadsheetId = texto_(item.spreadsheetId);
-      if (!spreadsheetId) return index;
       if (!index[spreadsheetId]) index[spreadsheetId] = [];
       index[spreadsheetId].push(item);
       return index;
     }, {});
     const resultados = [];
     const reintentos = [];
-
     Object.keys(porLibro).forEach(spreadsheetId => {
       const compras = porLibro[spreadsheetId];
       const ss = SpreadsheetApp.openById(spreadsheetId);
       const compraIds = compras.map(item => numero_(item.compraId));
-      const resultado = procesarPostCompraDetalleQTAS_(ss, compraIds, new Date());
+      const resultado = procesarPostCompraDetalleQTAS_(ss, compraIds, new Date(), {
+        forzarCostos: compras.some(item => item.forzarCostos === true)
+      });
       const completado = resultado.inventario.ok && resultado.costoProductoCalculado.ok;
       if (!completado) compras.forEach(item => reintentos.push(item));
-      resultados.push({
-        spreadsheetId: spreadsheetId,
-        compras: compraIds,
-        completed: completado,
-        inventario: resultado.inventario,
-        costoProductoCalculado: resultado.costoProductoCalculado
-      });
+      resultados.push({ spreadsheetId, compras: compraIds, completed: completado,
+        inventario: resultado.inventario, costoProductoCalculado: resultado.costoProductoCalculado });
     });
-
-    const pendientesSiguientes = finalizarPostProcesoCompraQTAS_(reintentos);
-    return {
-      ok: true,
-      processed: lote.length,
-      pending: pendientesSiguientes.length,
-      results: resultados
-    };
+    SpreadsheetApp.flush();
+    const pendientesSiguientes = reintentos.concat(restantes);
+    guardarColaPostCompraQTAS_(pendientesSiguientes);
+    if (pendientesSiguientes.length) programarColaPostCompraQTAS_();
+    return { ok: true, processed: lote.length, pending: pendientesSiguientes.length, results: resultados };
   } catch (error) {
-    Logger.log(`No se pudo procesar la cola postcompra: ${error.message}`);
-    const pendientesSiguientes = finalizarPostProcesoCompraQTAS_(lote);
-    return {
-      ok: false,
-      retryScheduled: true,
-      reason: error.message,
-      pending: pendientesSiguientes.length
-    };
-  }
-}
-
-function finalizarPostProcesoCompraQTAS_(reintentos) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(5000);
-  try {
-    const pendientesActuales = leerColaPostCompraQTAS_();
-    const pendientes = unirColaPostCompraQTAS_(reintentos, pendientesActuales);
-    guardarColaPostCompraQTAS_(pendientes);
-    PropertiesService.getScriptProperties().deleteProperty(QTAS_POST_COMPRA_PROCESSING_KEY);
-    if (pendientes.length) programarColaPostCompraQTAS_();
-    return pendientes;
+    Logger.log('No se pudo procesar la cola postcompra: ' + error.message);
+    programarColaPostCompraQTAS_();
+    return { ok: false, retryScheduled: true, reason: error.message };
   } finally {
     lock.releaseLock();
   }
@@ -358,14 +340,17 @@ function unirColaPostCompraQTAS_(primero, segundo) {
   });
 }
 
-function procesarPostCompraDetalleQTAS_(ss, compraIds, ahora) {
+function procesarPostCompraDetalleQTAS_(ss, compraIds, ahora, options) {
   const ids = (compraIds || []).reduce((index, value) => {
     const compraId = numero_(value);
     if (compraId > 0) index[compraId] = true;
     return index;
   }, {});
   const detalleSheet = ss.getSheetByName(QTAS.sheets.compraDetalle);
-  const detalleRows = leerObjetos_(detalleSheet)
+  const keys = Object.keys(ids);
+  const detalleRows = ((options && options.detalleRows) || (keys.length === 1
+    ? leerObjetosPorIdNumericoQTAS_(detalleSheet, 'Compra_ID', Number(keys[0]))
+    : leerObjetos_(detalleSheet)))
     .filter(row => ids[numero_(row.Compra_ID)] && !esRegistroAnulado_(row.Estado_Registro));
   const tieneCostosActualizables = detalleRows.some(row =>
     (row.Impacta_Costo === true || normalizarClaveTexto_(row.Impacta_Costo) === 'true') && numero_(row.Costo_Unitario) > 0
@@ -383,7 +368,7 @@ function procesarPostCompraDetalleQTAS_(ss, compraIds, ahora) {
     inventario = { ok: false, skipped: true, reason: error.message, movimientos: 0 };
   }
 
-  if (!tieneCostosActualizables) {
+  if (!tieneCostosActualizables && !(options && options.forzarCostos)) {
     // Un gasto sin impacto de costos no debe reconstruir el catalogo completo.
     costoProductoCalculado = {
       ok: true,
@@ -454,7 +439,7 @@ function programarColaPostCompraQTAS_() {
 
     ScriptApp.newTrigger(QTAS_POST_COMPRA_TRIGGER)
       .timeBased()
-      .after(15 * 1000)
+      .after(60 * 1000)
       .create();
     return { scheduled: true, reason: '' };
   } catch (error) {
@@ -753,12 +738,12 @@ function listarCostosVigentesQTAS_() {
     }));
 }
 
-function listarComprasRecientesQTAS_() {
+function listarComprasRecientesQTAS_(compras, origenes) {
   const ss = SpreadsheetApp.getActive();
   const sheet = ss.getSheetByName(QTAS.sheets.compras);
-  const origenesPorCompra = leerOrigenesFondosPorCompraQTAS_();
+  const origenesPorCompra = origenes || leerOrigenesFondosPorCompraQTAS_();
 
-  return leerObjetos_(sheet)
+  return (compras || leerObjetos_(sheet))
     .filter(row => numero_(row.Compra_ID) > 0 && !esRegistroAnulado_(row.Estado_Registro))
     .sort((a, b) => {
       const fechaA = valorFechaCompraCanonicaQTAS_(a, new Date());
@@ -1151,7 +1136,7 @@ function construirCompraOrigenIdQTAS_(compraDetalleId, aportante, origenFondos) 
   return `COF-${detalle}${sufijoOrigen}-${persona}`.slice(0, 99);
 }
 
-function leerOrigenesFondosPorCompraQTAS_() {
+function leerOrigenesFondosPorCompraQTAS_(rows) {
   const ss = SpreadsheetApp.getActive();
   const sheet = ss.getSheetByName(QTAS.sheets.compraOrigenesFondos);
 
@@ -1163,7 +1148,7 @@ function leerOrigenesFondosPorCompraQTAS_() {
     return {};
   }
 
-  return leerObjetos_(sheet).reduce((acc, row) => {
+  return (rows || leerObjetos_(sheet)).reduce((acc, row) => {
     const compraId = numero_(row.Compra_ID);
     if (compraId <= 0) return acc;
     if (!acc[compraId]) {
@@ -1256,7 +1241,10 @@ function cuadrarFondosCompraQTAS(payload) {
       );
     }
 
-    validarAsignacionesActualesCompraQTAS_(datos);
+    const seguimiento = leerCuadreCompraQTAS_(ss, compraId);
+    const ajustePendiente = Boolean(seguimiento && seguimiento.Estado_Cuadre === 'Pendiente ajuste');
+    if (ajustePendiente) validarAsignacionesHistoricasAjusteCompraQTAS_(datos);
+    else validarAsignacionesActualesCompraQTAS_(datos);
     const nuevasFilas = construirFilasCuadreFondosCompraQTAS_({
       compra: datos.compra,
       detalles: datos.detalles,
@@ -1270,12 +1258,16 @@ function cuadrarFondosCompraQTAS(payload) {
       .concat(nuevasFilas);
     const totalDespues = redondear_(sumar_(filasDespues.map(row => numero_(row.Monto_Asignado))));
 
-    if (Math.abs(totalAntes - totalDespues) > 0.009) {
-      throw new Error('El cuadre alteraria el total general de fondos. No se aplico ningun cambio.');
+    const totalPrevioCompra = redondear_(sumar_(datos.filasCompra.map(row => numero_(row.Monto_Asignado))));
+    const diferenciaAutorizada = ajustePendiente ? redondear_(totalCompra - totalPrevioCompra) : 0;
+    if (Math.abs(redondear_(totalDespues - totalAntes) - diferenciaAutorizada) > 0.009) {
+      throw new Error('El cuadre alteraria fondos fuera de la diferencia de esta compra. No se aplico ningun cambio.');
     }
 
     validarFilasCuadreFondosCompraQTAS_(datos, nuevasFilas, aportes);
-    sobrescribirObjetosHojaQTAS_(datos.origenesSheet, datos.origenesHeaders, filasDespues);
+    ejecutarSincronizacionPorIdQTAS_(planificarSincronizacionPorIdQTAS_(
+      datos.origenesSheet, datos.origenesHeaders, datos.filasCompra, nuevasFilas, 'Compra_Origen_ID'));
+    resolverPendienteCuadreCompraQTAS_(ss, compraId);
     limpiarCachesEjecucionQTAS_();
     invalidarCacheDocumentoQTAS_('origenes_fondos_reglas_memoria_v2');
 
@@ -1288,6 +1280,7 @@ function cuadrarFondosCompraQTAS(payload) {
       filasActualizadas: nuevasFilas.length,
       totalGeneralAntes: totalAntes,
       totalGeneralDespues: totalDespues,
+      diferenciaRegularizada: diferenciaAutorizada,
       compra: resumenCompraRecienteQTAS_(datos.compra, resumenFondos)
     };
   });
@@ -1305,7 +1298,7 @@ function obtenerDatosCompraParaCuadreFondosQTAS_(ss, compraId) {
     .filter(row => numero_(row.Compra_ID) === compraId && !esRegistroAnulado_(row.Estado_Registro));
   if (!detalles.length) throw new Error('La compra no tiene lineas activas para cuadrar.');
 
-  const todasLasFilas = leerObjetos_(origenesSheet);
+  const todasLasFilas = leerObjetosConMeta_(origenesSheet);
   const filasCompra = todasLasFilas.filter(row => numero_(row.Compra_ID) === compraId);
   const filasPorDetalle = filasCompra.reduce((index, row) => {
     const detalleId = texto_(row.Compra_Detalle_ID);
@@ -1331,6 +1324,7 @@ function resumenCompraParaCuadreFondosQTAS_(datos) {
   return Object.assign(
     resumenCompraRecienteQTAS_(datos.compra, resumenFondos),
     {
+      diferenciaPendiente: redondear_(numero_(datos.compra.Total_Compra) - sumar_((datos.filasCompra || []).map(row => numero_(row.Monto_Asignado)))),
       aportes: normalizarAportesCuadreFondosCompraQTAS_(resumenFondos.montosPorOrigen),
       aportantes: resumenFondos.montosPorAportante || {}
     }
@@ -1367,6 +1361,28 @@ function normalizarAportesCuadreFondosCompraQTAS_(value) {
     Majo: redondear_(Math.max(0, numero_(raw.Majo !== undefined ? raw.Majo : raw.majo))),
     Mush: redondear_(Math.max(0, numero_(raw.Mush !== undefined ? raw.Mush : raw.mush)))
   };
+}
+
+// Una diferencia documentada por una edicion no autoriza borrar aportes
+// desconocidos, duplicados o de detalles que ya no existen.
+function validarAsignacionesHistoricasAjusteCompraQTAS_(datos) {
+  const detalleIds = new Set((datos.detalles || []).map(row => texto_(row.Compra_Detalle_ID)));
+  const ids = new Set();
+  const cubiertos = new Set();
+  if (detalleIds.size !== (datos.detalles || []).length) throw new Error('Detalles duplicados en el cuadre.');
+  (datos.filasCompra || []).forEach(row => {
+    const id = texto_(row.Compra_Origen_ID);
+    const detalle = texto_(row.Compra_Detalle_ID);
+    const origen = normalizarOrigenFondosQTAS_(row.Origen_Fondos);
+    const aportante = normalizarAportanteOrigenFondosQTAS_(row.Aportante);
+    if (!id || ids.has(id) || !detalleIds.has(detalle) || !origen || !aportante ||
+        !Number.isFinite(Number(row.Monto_Asignado)) || numero_(row.Monto_Asignado) < 0) {
+      throw new Error('Asignaciones historicas invalidas. Reconciliar antes de continuar.');
+    }
+    ids.add(id);
+    cubiertos.add(detalle);
+  });
+  if (cubiertos.size !== detalleIds.size) throw new Error('Faltan asignaciones historicas de la compra.');
 }
 
 function validarAsignacionesActualesCompraQTAS_(datos) {
@@ -1772,7 +1788,7 @@ function upsertCostoReferenciaHistoricoQTAS_(context) {
   }
 
   const nueva = {
-    Costo_ID: siguienteIdConPrefijo_(sheet, 'Costo_ID', 'COST-', 4),
+    Costo_ID: siguienteIdCostoReferenciaDesdeFilasQTAS_(rows),
     Compra_ID: numero_(context.compraId),
     Item: texto_(context.linea.Item),
     Tipo_Item: texto_(context.linea.Tipo_Item),
@@ -1826,28 +1842,36 @@ function eliminarCompraRecienteQTAS(payload) {
       throw new Error(`${origenesRef.reason} Repara el modelo antes de eliminar compras desde el ERP.`);
     }
 
-    const comprasAntes = leerObjetos_(comprasSheet);
+    const comprasAntes = leerObjetosPorIdNumericoQTAS_(comprasSheet, 'Compra_ID', compraId);
     const compra = comprasAntes.find(row => numero_(row.Compra_ID) === compraId);
     if (!compra || esRegistroAnulado_(compra.Estado_Registro)) {
       throw new Error('La compra ya no esta disponible para eliminar.');
     }
 
-    const detalleAntes = leerObjetos_(detalleSheet);
-    const costosAntes = leerObjetos_(costosSheet);
-    const origenesAntes = origenesRef.ok ? leerObjetos_(origenesRef.sheet) : [];
+    const detalleAntes = leerObjetosPorIdNumericoQTAS_(detalleSheet, 'Compra_ID', compraId);
+    const costosAntes = leerObjetosPorIdNumericoQTAS_(costosSheet, 'Compra_ID', compraId);
+    const origenesAntes = origenesRef.ok ? leerObjetosPorIdNumericoQTAS_(origenesRef.sheet, 'Compra_ID', compraId) : [];
+    const cuadreSheet = hojaCuadreComprasQTAS_(ss, false);
+    const cuadreAntes = cuadreSheet ? leerObjetosPorIdNumericoQTAS_(cuadreSheet, 'Compra_ID', compraId) : [];
 
     const comprasDespues = comprasAntes.filter(row => numero_(row.Compra_ID) !== compraId);
     const detalleDespues = detalleAntes.filter(row => numero_(row.Compra_ID) !== compraId);
     const origenesDespues = origenesAntes.filter(row => numero_(row.Compra_ID) !== compraId);
 
-    sobrescribirObjetosHojaQTAS_(comprasSheet, comprasHeaders, comprasDespues);
-    sobrescribirObjetosHojaQTAS_(detalleSheet, detalleHeaders, detalleDespues);
-    if (origenesRef.ok) {
-      sobrescribirObjetosHojaQTAS_(origenesRef.sheet, origenesRef.headers, origenesDespues);
-    }
+    if (comprasAntes.length !== 1 || cuadreAntes.length > 1) throw new Error('Compra o seguimiento duplicado.');
+    const planes = [
+      planificarSincronizacionPorIdQTAS_(comprasSheet, comprasHeaders, comprasAntes, [], 'Compra_ID'),
+      planificarSincronizacionPorIdQTAS_(detalleSheet, detalleHeaders, detalleAntes, [], 'Compra_Detalle_ID')
+    ];
+    if (origenesRef.ok) planes.push(planificarSincronizacionPorIdQTAS_(origenesRef.sheet, origenesRef.headers, origenesAntes, [], 'Compra_Origen_ID'));
+    if (cuadreSheet) planes.push(planificarSincronizacionPorIdQTAS_(cuadreSheet, getHeaders_(cuadreSheet), cuadreAntes, [], 'Compra_ID'));
+    const claves = clavesCostoCompraAfectadasQTAS_(detalleAntes.concat(costosAntes));
+    planes.forEach(ejecutarSincronizacionPorIdQTAS_);
+    const cola = leerColaPostCompraQTAS_();
+    guardarColaPostCompraQTAS_(cola.filter(row => texto_(row.spreadsheetId) !== ss.getId() || numero_(row.compraId) !== compraId));
 
     const costosReconstruidos = reconstruirCostosReferenciaDesdeFuentesQTAS_({
-      ss: ss
+      ss: ss, claves: claves
     });
     const costoProductoCalculado = reconstruirCostoProductoCalculadoInternoQTAS_({
       ss: ss,
@@ -1887,7 +1911,10 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
   const costosSheet = ss.getSheetByName(QTAS.sheets.costosReferencia);
   const detalleSheet = ss.getSheetByName(QTAS.sheets.compraDetalle);
   const headers = getHeaders_(costosSheet);
-  const rowsActuales = leerObjetos_(costosSheet);
+  const selectivo = Array.isArray(settings.claves);
+  const claves = new Set(settings.claves || []);
+  if (selectivo && !claves.size) return { ok: true, eventosFuente: 0, rows: 0 };
+  const rowsActuales = leerObjetosConMeta_(costosSheet);
   const detalleCompra = leerObjetos_(detalleSheet)
     .filter(row =>
       numero_(row.Compra_ID) > 0 &&
@@ -1907,7 +1934,7 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
     const key = claveCostoHistoricoQTAS_(tipoItem, item, unidad);
     const fuenteTipo = texto_(row.Fuente_Tipo) || (numero_(row.Compra_ID) > 0 ? 'Compra' : 'Manual');
     const fechaDesde = row.Fecha_Desde ? resolverFechaOperacion_(row.Fecha_Desde, new Date()) : null;
-    if (!key || !fechaDesde || !estaActivo_(row.Activo)) return;
+    if (!key || !fechaDesde || !estaActivo_(row.Activo) || (selectivo && !claves.has(key))) return;
 
     const identity = construirIdentidadEventoCostoHistoricoQTAS_({
       key: key,
@@ -1945,7 +1972,7 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
     const item = texto_(row.Item);
     const unidad = normalizarUnidadCanonicaQTAS_(row.Unidad);
     const key = claveCostoHistoricoQTAS_(tipoItem, item, unidad);
-    if (!key) return;
+    if (!key || (selectivo && !claves.has(key))) return;
 
     eventos.push({
       key: key,
@@ -1975,7 +2002,8 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
     eventosPorClave[evento.key].push(evento);
   });
 
-  let nextCostoId = siguienteIdConPrefijo_(costosSheet, 'Costo_ID', 'COST-', 4);
+  // El historico no esta necesariamente ordenado por ID.
+  let nextCostoId = siguienteIdCostoReferenciaDesdeFilasQTAS_(rowsActuales);
   const reconstruidas = [];
 
   Object.keys(eventosPorClave)
@@ -2027,11 +2055,12 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
       });
     });
 
-  sobrescribirObjetosHojaQTAS_(
-    costosSheet,
-    headers,
-    reconstruidas.sort(compararFilasCostoHistoricoQTAS_)
-  );
+  reconstruidas.sort(compararFilasCostoHistoricoQTAS_);
+  if (selectivo) {
+    aplicarReconstruccionCostosSelectivaQTAS_(costosSheet, headers, rowsActuales, reconstruidas, claves);
+  } else {
+    sobrescribirObjetosHojaQTAS_(costosSheet, headers, reconstruidas);
+  }
   limpiarCachesEjecucionQTAS_();
 
   return {
@@ -2039,6 +2068,33 @@ function reconstruirCostosReferenciaDesdeFuentesQTAS_(payload) {
     eventosFuente: eventos.length,
     rows: reconstruidas.length
   };
+}
+
+// Calcular el siguiente ID a partir del maximo real, incluso tras ordenar el historico.
+function clavesCostoCompraAfectadasQTAS_(rows) {
+  return Array.from(new Set((rows || []).map(row => claveCostoHistoricoQTAS_(row.Tipo_Item, row.Item, row.Unidad)).filter(Boolean)));
+}
+
+function siguienteIdCostoReferenciaDesdeFilasQTAS_(rows) {
+  const max = (rows || []).reduce((value, row) => {
+    const match = /^COST-(\d+)$/.exec(texto_(row.Costo_ID));
+    return match ? Math.max(value, Number(match[1])) : value;
+  }, 0);
+  return 'COST-' + String(max + 1).padStart(4, '0');
+}
+
+// Solo se modifica el historico de las claves afectadas. Se preservan filas
+// inactivas y filas de otros items. Usar el borrado validado existente.
+function aplicarReconstruccionCostosSelectivaQTAS_(sheet, headers, actuales, nuevas, claves) {
+  const ids = new Set();
+  actuales.forEach(row => {
+    const id = texto_(row.Costo_ID);
+    if (!id || ids.has(id)) throw new Error('Costos_Referencia tiene IDs faltantes o duplicados. Reconciliar antes de editar.');
+    ids.add(id);
+  });
+  const afectadas = actuales.filter(row => estaActivo_(row.Activo) &&
+    claves.has(claveCostoHistoricoQTAS_(row.Tipo_Item, row.Item, row.Unidad)));
+  return ejecutarSincronizacionPorIdQTAS_(planificarSincronizacionPorIdQTAS_(sheet, headers, afectadas, nuevas, 'Costo_ID'));
 }
 
 function normalizarListaIdsObjetivoQTAS_(value) {
@@ -2106,4 +2162,83 @@ function compararFilasCostoHistoricoQTAS_(a, b) {
   if (fechaA !== fechaB) return fechaA.localeCompare(fechaB);
 
   return texto_(a.Costo_ID).localeCompare(texto_(b.Costo_ID));
+}
+
+// Seguimiento operativo independiente: nunca altera las asignaciones de fondos.
+function hojaCuadreComprasQTAS_(ss, create) {
+  const name = QTAS.sheets.comprasCuadre;
+  let sheet = ss.getSheetByName(name);
+  if (!sheet && create) sheet = asegurarHojaModelo_(ss, name, QTAS.schemas[name]);
+  if (sheet && !headersIguales_(getHeaders_(sheet), QTAS.schemas[name])) {
+    throw new Error('La hoja Compras_Cuadre no tiene encabezados validos.');
+  }
+  return sheet;
+}
+
+function leerCuadreCompraQTAS_(ss, id) {
+  const sheet = hojaCuadreComprasQTAS_(ss, false);
+  if (!sheet) return null;
+  const rows = leerObjetosPorIdNumericoQTAS_(sheet, 'Compra_ID', id);
+  if (rows.length > 1) throw new Error('Seguimiento de compra duplicado.');
+  return rows[0] || null;
+}
+
+function esPendienteCuadreCompraQTAS_(row) {
+  return Boolean(row && (row.Estado_Cuadre === QTAS.status.cuadre.pendiente || row.Estado_Cuadre === 'Pendiente ajuste'));
+}
+
+function guardarPendienteCuadreCompraQTAS_(ss, id, solicitado, nueva, ahora, ajuste) {
+  const sheet = hojaCuadreComprasQTAS_(ss, solicitado === true || ajuste === true);
+  if (!sheet) return false;
+  const rows = leerObjetosPorIdNumericoQTAS_(sheet, 'Compra_ID', id);
+  if (rows.length > 1) throw new Error('Seguimiento de compra duplicado.');
+  const existente = rows[0];
+  const pendiente = esPendienteCuadreCompraQTAS_(existente);
+  // La diferencia de una edicion tiene su propio estado; un checkbox normal no lo elimina.
+  if (ajuste !== true && !nueva && (pendiente || solicitado !== true)) return pendiente;
+  if (ajuste === true && existente && existente.Estado_Cuadre === 'Pendiente ajuste') return true;
+  if (!existente && solicitado !== true && ajuste !== true) return false;
+  const row = {
+    Compra_ID: id,
+    Estado_Cuadre: ajuste === true ? 'Pendiente ajuste' : solicitado === true ? QTAS.status.cuadre.pendiente : '',
+    Fecha_Pendiente_Cuadre: pendiente && existente.Fecha_Pendiente_Cuadre ? existente.Fecha_Pendiente_Cuadre : (solicitado === true || ajuste === true ? (ahora || new Date()) : ''),
+    Fecha_Resuelto_Cuadre: ''
+  };
+  const headers = getHeaders_(sheet);
+  if (existente) actualizarFilaObjeto_(sheet, existente.__rowNumber, headers, row);
+  else escribirFilas_(sheet, [filaDesdeHeaders_(headers, row)]);
+  return solicitado === true || ajuste === true;
+}
+
+function resolverPendienteCuadreCompraQTAS_(ss, id) {
+  const sheet = hojaCuadreComprasQTAS_(ss, false);
+  if (!sheet) return;
+  const row = leerCuadreCompraQTAS_(ss, id);
+  if (!esPendienteCuadreCompraQTAS_(row)) return;
+  actualizarFilaObjeto_(sheet, row.__rowNumber, getHeaders_(sheet), Object.assign({}, row, {
+    Estado_Cuadre: QTAS.status.cuadre.resuelto, Fecha_Resuelto_Cuadre: new Date()
+  }));
+}
+
+function construirCuadresComprasPendientesQTAS_(ss, compras) {
+  const sheet = hojaCuadreComprasQTAS_(ss, false);
+  if (!sheet) return [];
+  const pendientes = new Map(leerObjetos_(sheet)
+    .filter(esPendienteCuadreCompraQTAS_)
+    .map(row => [numero_(row.Compra_ID), row]));
+  if (!pendientes.size) return [];
+  return (compras || leerObjetos_(ss.getSheetByName(QTAS.sheets.compras)))
+    .filter(row => pendientes.has(numero_(row.Compra_ID)) && !esRegistroAnulado_(row.Estado_Registro))
+    .map(row => ({
+      compraId: numero_(row.Compra_ID), proveedor: texto_(row.Proveedor),
+      fechaCompra: fechaInput_(row.Fecha_Compra), itemsResumen: texto_(row.Items_Resumen),
+      medioPago: texto_(row.Medio_Pago), totalCompra: numero_(row.Total_Compra),
+      ajustePendiente: pendientes.get(numero_(row.Compra_ID)).Estado_Cuadre === 'Pendiente ajuste',
+      fechaPendienteCuadre: fechaInput_(pendientes.get(numero_(row.Compra_ID)).Fecha_Pendiente_Cuadre)
+    })).sort((a,b) => a.fechaPendienteCuadre.localeCompare(b.fechaPendienteCuadre));
+}
+
+function getCuadresComprasPendientesQTAS() {
+  const ss = validarModeloSoloLecturaQTAS_({ sheetNames: [QTAS.sheets.compras], validarConfig: false });
+  return construirCuadresComprasPendientesQTAS_(ss);
 }

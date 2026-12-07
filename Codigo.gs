@@ -9,6 +9,7 @@ var QTAS = {
     productos: 'Productos',
     precios: 'Precios_Referencia',
     compras: 'Compras',
+    comprasCuadre: 'Compras_Cuadre',
     compraDetalle: 'Compra_Detalle',
     costosReferencia: 'Costos_Referencia',
     inventarioControl: 'Inventario_Control',
@@ -52,6 +53,7 @@ var QTAS = {
     }
   },
   schemas: {
+    Compras_Cuadre: ['Compra_ID', 'Estado_Cuadre', 'Fecha_Pendiente_Cuadre', 'Fecha_Resuelto_Cuadre'],
     Productos: [
       'Producto_Estandar',
       'Unidad_Default',
