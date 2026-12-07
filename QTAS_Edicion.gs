@@ -57,6 +57,7 @@ function obtenerCompraParaEdicionQTAS(payload) {
     medioPago: texto_(compra.Medio_Pago),
     comentarioCompra: texto_(compra.Comentario_Compra),
     origenFondos: texto_(origen && origen.Origen_Fondos),
+    pendienteCuadre: Boolean((leerCuadreCompraQTAS_(ss, compraId) || {}).Estado_Cuadre === QTAS.status.cuadre.pendiente),
     lineas: detalle.map(row => ({
       tipoItem: texto_(row.Tipo_Item), item: texto_(row.Item),
       cantidad: numero_(row.Cantidad), unidad: texto_(row.Unidad),
@@ -144,6 +145,8 @@ function editarCompraCompletaQTAS_(payload) {
       Total_Compra: totalCompra, Medio_Pago: medioPago,
       Comentario_Compra: texto_(payload.comentarioCompra)
     });
+    if (payload.pendienteCuadre === true) hojaCuadreComprasQTAS_(ss, true);
+    leerCuadreCompraQTAS_(ss, compraId);
     // Se retiran solo los movimientos de ESTA compra, nunca ajustes fisicos.
     eliminarMovimientosInventarioPorFuentesQTAS_({ ss: ss, compraId: compraId });
     actualizarFilaObjeto_(comprasSheet, original.__rowNumber, getHeaders_(comprasSheet), actualizada);
@@ -153,9 +156,10 @@ function editarCompraCompletaQTAS_(payload) {
     const postProceso = encolarPostProcesoCompraQTAS_({
       spreadsheetId: ss.getId(), compraId: compraId, programar: true
     });
+    const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, false);
     limpiarCachesEjecucionQTAS_();
     return {
-      ok: true, compraId: compraId, totalCompra: totalCompra, backupId: backup.backupFileId,
+      ok: true, compraId: compraId, totalCompra: totalCompra, pendienteCuadre: pendienteCuadre, backupId: backup.backupFileId,
       postProceso: postProceso, compraReciente: resumenCompraRecienteQTAS_(actualizada,
         leerOrigenesFondosPorCompraQTAS_()[compraId])
     };
@@ -186,6 +190,7 @@ function obtenerVentaParaEdicionQTAS(payload) {
     fechaVenta: fechaInput_(venta.Fecha_Venta),
     cliente: { clienteId: texto_(venta.Cliente_ID), nombre: texto_(venta.Nombre) },
     comentarioVenta: texto_(venta.Comentario_Venta),
+    pendienteCuadre: normalizarEstadoCuadreVentaQTAS_((leerCuadreVentaFormularioQTAS_(ss, ventaId) || {}).Estado_Cuadre) === QTAS.status.cuadre.pendiente,
     lineas: detalle.map(row => ({
       producto: texto_(row.Producto_Estandar),
       cantidad: numero_(row.Cantidad), unidad: texto_(row.Unidad),
@@ -310,6 +315,8 @@ function editarVentaCompletaQTAS_(payload) {
       Regla_Distribucion_Venta_ID: regla.reglaId,
       Steve_Pct_Venta: regla.steve, Majo_Pct_Venta: regla.majo, Mush_Pct_Venta: regla.mush
     });
+    if (payload.pendienteCuadre === true) obtenerHojaVentasEnvioQTAS_(ss, { create: true, validate: true });
+    leerCuadreVentaFormularioQTAS_(ss, ventaId);
     eliminarMovimientosInventarioPorFuentesQTAS_({
       ss: ss, ventaId: ventaId,
       detalleIds: anteriores.map(row => texto_(row.Detalle_ID))
@@ -330,9 +337,10 @@ function editarVentaCompletaQTAS_(payload) {
     const postProceso = encolarPostProcesoVentaQTAS_({
       spreadsheetId: ss.getId(), ventaId: ventaId, programar: true
     });
+    const pendienteCuadre = guardarPendienteCuadreVentaFormularioQTAS_(ss, ventaId, payload.pendienteCuadre);
     limpiarCachesEjecucionQTAS_();
     return {
-      ok: true, ventaId: ventaId, clienteId: cliente.clienteId, nombre: cliente.nombre,
+      pendienteCuadre: pendienteCuadre, ok: true, ventaId: ventaId, clienteId: cliente.clienteId, nombre: cliente.nombre,
       totalVenta: total, totalPagado: pagados.totalPagado,
       saldo: actualizada.Saldo, backupId: backup.backupFileId,
       postProceso: postProceso
@@ -501,11 +509,14 @@ function intentarEdicionVentaAdministrativaQTAS_(payload, performance) {
       }
       agregarCambioCeldaEdicionQTAS_(plan, pagosSheet, row, 'Comentario_Pago', texto_(input.comentarioPago));
     });
+    if (payload.pendienteCuadre === true) obtenerHojaVentasEnvioQTAS_(ss, { create: true, validate: true });
+    const cuadreAnterior = leerCuadreVentaFormularioQTAS_(ss, id);
     medirBloqueRendimientoQTAS_(performance, 'escriturasSelectivas', () => aplicarCambiosCeldasEdicionQTAS_(plan));
+    const pendienteCuadre = guardarPendienteCuadreVentaFormularioQTAS_(ss, id, payload.pendienteCuadre);
     limpiarCachesEjecucionQTAS_();
-    return { ok: true, ventaId: id, clienteId: texto_(original.Cliente_ID), nombre: texto_(original.Nombre),
+    return { pendienteCuadre: pendienteCuadre, ok: true, ventaId: id, clienteId: texto_(original.Cliente_ID), nombre: texto_(original.Nombre),
       totalVenta: numero_(original.Total_Venta), totalPagado: numero_(original.Total_Pagado),
-      saldo: numero_(original.Saldo), selective: true, sinCambios: plan.length === 0,
+      saldo: numero_(original.Saldo), selective: true, sinCambios: plan.length === 0 && pendienteCuadre === Boolean(cuadreAnterior && cuadreAnterior.Estado_Cuadre === QTAS.status.cuadre.pendiente),
       postProceso: { queued: false }, cambiosCeldas: plan.length, mediosCambiados: mediosCambiados };
   }, performance);
 }
@@ -535,10 +546,13 @@ function intentarEdicionCompraAdministrativaQTAS_(payload, performance) {
     const medio = medioPagoValidoEdicionQTAS_(payload.medioPago, original.Medio_Pago,
       normalizarMedioPagoQTAS_(payload.medioPago) === texto_(original.Medio_Pago) ? [] : leerMediosPagoConfiguradosQTAS_());
     agregarCambioCeldaEdicionQTAS_(plan, comprasSheet, original, 'Medio_Pago', medio);
+    if (payload.pendienteCuadre === true) hojaCuadreComprasQTAS_(ss, true);
+    const cuadreAnterior = leerCuadreCompraQTAS_(ss, id);
     medirBloqueRendimientoQTAS_(performance, 'escriturasSelectivas', () => aplicarCambiosCeldasEdicionQTAS_(plan));
+    const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, id, payload.pendienteCuadre, false);
     limpiarCachesEjecucionQTAS_();
-    return { ok: true, compraId: id, totalCompra: numero_(original.Total_Compra),
-      selective: true, sinCambios: plan.length === 0, cambiosCeldas: plan.length,
+    return { pendienteCuadre: pendienteCuadre, ok: true, compraId: id, totalCompra: numero_(original.Total_Compra),
+      selective: true, sinCambios: plan.length === 0 && pendienteCuadre === Boolean(cuadreAnterior && cuadreAnterior.Estado_Cuadre === QTAS.status.cuadre.pendiente), cambiosCeldas: plan.length,
       postProceso: { queued: false }, compraReciente: resumenCompraRecienteQTAS_(
         Object.assign({}, original, { Medio_Pago: medio }), leerOrigenesFondosPorCompraQTAS_(origenes)[id]) };
   }, performance);
