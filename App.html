@@ -827,6 +827,7 @@
           <button id="guardarVentaBtn" class="btn full" type="button" onclick="guardarVenta()">Guardar venta</button>
           <button id="cancelarEdicionVentaBtn" class="btn ghost full hidden" type="button" onclick="cancelarEdicionVenta()">Cancelar edición</button>
           <div id="estado" class="status-box">Completa los datos para registrar una venta.</div>
+          <div id="colaRegistrosVenta" class="status-box hidden" role="status" aria-live="polite"></div>
         </main>
 
         <aside>
@@ -1071,6 +1072,7 @@
           <button id="guardarCompraBtn" class="btn full" type="button" onclick="guardarCompra()">Guardar compra</button>
           <button id="cancelarEdicionCompraBtn" class="btn ghost full hidden" type="button" onclick="cancelarEdicionCompra()">Cancelar edición</button>
           <div id="estadoCompra" class="status-box">Completa los datos para registrar una compra.</div>
+          <div id="colaRegistrosCompra" class="status-box hidden" role="status" aria-live="polite"></div>
         </main>
 
         <aside>
@@ -1630,6 +1632,7 @@
       inicializarSelectorMovil_();
       const initial = normalizarVistaApp_(document.body.dataset.initialView || 'ventas');
       mostrarVistaApp(initial, { inicial: true });
+      restaurarColaAltasQTAS_();
     }
 
     let selectMovilActivo_ = null;
@@ -1810,6 +1813,7 @@
 
     function cerrarAppQTAS() {
       if (typeof google === 'undefined' || !google.script || !google.script.host || !google.script.host.close) return;
+      if (colaAltasQTAS_.items.length && !confirm('Hay registros pendientes de confirmar o revisar. ¿Cerrar de todas formas?')) return;
       google.script.host.close();
     }
 
@@ -2896,6 +2900,234 @@
       recalcular();
     }
 
+    // Registro consecutivo: una sola solicitud de alta activa por pestaña.
+    // La confirmacion definitiva siempre procede del servidor, nunca de la cola local.
+    function crearColaAltasQTAS_(enviar, actualizar, confirmar) {
+      const items = [];
+      let activo = false;
+      let secuencia = 0;
+      function siguiente() {
+        if (activo) return;
+        const item = items.find(row => row.estado === 'pendiente');
+        if (!item) return;
+        activo = true;
+        item.estado = 'guardando';
+        actualizar(items);
+        function terminar(resp, error) {
+          if (item.estado !== 'guardando') return;
+          activo = false;
+          if (error || !resp || resp.ok !== true) {
+            item.estado = 'revisar';
+            item.error = String(error && error.message || error || resp && resp.reason || 'Respuesta sin confirmacion.');
+          } else {
+            items.splice(items.indexOf(item), 1);
+            // Un fallo de render no vuelve a enviar una operacion ya confirmada.
+            try { confirmar(item, resp); } catch (err) { console.error('Alta confirmada; fallo actualizando la vista.', err); }
+          }
+          actualizar(items);
+          siguiente();
+        }
+        try { enviar(item, resp => terminar(resp, null), error => terminar(null, error || 'Error sin confirmacion')); }
+        catch (error) { terminar(null, error); }
+      }
+      return {
+        items,
+        agregar(tipo, payload) {
+          if (items.length >= 20) return false;
+          items.push({ id: ++secuencia, tipo, payload: JSON.parse(JSON.stringify(payload)), estado: 'pendiente' });
+          actualizar(items);
+          siguiente();
+          return true;
+        },
+        retirar(id) {
+          const index = items.findIndex(item => item.id === id && item.estado === 'revisar');
+          if (index < 0) return false;
+          items.splice(index, 1);
+          actualizar(items);
+          return true;
+        },
+        restaurar(rows) {
+          (rows || []).slice(0, 20).forEach(row => {
+            if (!row || !['venta', 'compra'].includes(row.tipo) || !row.payload) return;
+            items.push({ id: ++secuencia, tipo: row.tipo, payload: row.payload, estado: 'revisar',
+              error: row.estado === 'pendiente' ? 'No se envio antes de salir de la pagina.' : 'Sesion interrumpida: verifica si se registro antes de volver a enviarlo.' });
+          });
+          actualizar(items);
+        }
+      };
+    }
+    // Fin del nucleo de cola de altas.
+
+    const CLAVE_COLA_ALTAS_QTAS_ = 'QTAS_COLA_ALTAS_V1:' + window.location.pathname;
+    const colaAltasQTAS_ = crearColaAltasQTAS_(
+      (item, ok, error) => {
+        const rpc = google.script.run.withSuccessHandler(ok).withFailureHandler(error);
+        if (item.tipo === 'venta') rpc.registrarVentaQTAS(item.payload);
+        else rpc.registrarCompraQTAS(item.payload);
+      },
+      actualizarColaAltasQTAS_,
+      confirmarAltaQTAS_
+    );
+    let almacenamientoColaDisponible_ = true;
+
+    function actualizarColaAltasQTAS_(items) {
+      try {
+        if (items.length) sessionStorage.setItem(CLAVE_COLA_ALTAS_QTAS_, JSON.stringify(items));
+        else sessionStorage.removeItem(CLAVE_COLA_ALTAS_QTAS_);
+        almacenamientoColaDisponible_ = true;
+      } catch (_) { almacenamientoColaDisponible_ = false; }
+      ['venta', 'compra'].forEach(tipo => {
+        const panel = document.getElementById(tipo === 'venta' ? 'colaRegistrosVenta' : 'colaRegistrosCompra');
+        if (!panel) return;
+        const propios = items.filter(item => item.tipo === tipo);
+        panel.classList.toggle('hidden', !propios.length);
+        panel.innerHTML = propios.map(item => {
+          const p = item.payload;
+          const nombre = tipo === 'venta' ? p.cliente.nombre : p.proveedor;
+          const total = tipo === 'venta'
+            ? p.lineas.reduce((sum, row) => sum + row.cantidad * row.precioVendidoUnitario - row.descuentoLinea, 0)
+            : p.lineas.reduce((sum, row) => sum + row.costoTotalLinea, 0);
+          const estado = item.estado === 'guardando' ? 'Guardando...' : item.estado === 'pendiente' ? 'En cola local' : 'Revisar: sin confirmacion';
+          return '<div style="margin-bottom:8px"><b>' + escapeHtml(nombre) + ' · ' + escapeHtml(moneda_(total)) +
+            '</b> · ' + estado + (item.estado === 'revisar'
+              ? '<div class="helper">' + escapeHtml(item.error) + '</div><button class="btn secondary" type="button" onclick="recuperarAltaQTAS_(' + item.id + ')">Recuperar formulario</button> <button class="btn secondary" type="button" onclick="descartarAltaQTAS_(' + item.id + ')">Descartar</button>'
+              : '') + '</div>';
+        }).join('') + (propios.length ? '<div class="helper">Puedes seguir registrando. No cierres la pagina hasta confirmar las operaciones.' +
+          (almacenamientoColaDisponible_ ? '' : ' El navegador no permite recuperar esta cola al recargar.') + '</div>' : '');
+      });
+    }
+
+    function confirmarAltaQTAS_(item, resp) {
+      if (item.tipo === 'venta') {
+        sincronizarClienteCatalogoLocal_(resp.clienteId, resp.nombre);
+        const dashboard = resp.dashboard || construirDashboardLocalTrasVenta_(resp);
+        document.getElementById('estado').innerText =
+          'Venta V' + resp.ventaId + ' registrada. Total ' + moneda_(resp.totalVenta) + '. Saldo ' + moneda_(resp.saldo) + '.';
+        registrarRendimientoOperacion_('registrarVentaQTAS', resp.performance);
+        aplicarDashboardVentas_(dashboard);
+        if (resp.pendienteCuadre) cargarCuadresPendientes_(++cargaVentasRecientesId);
+      } else {
+        document.getElementById('estadoCompra').innerText =
+          'Compra C' + resp.compraId + ' registrada. Total ' + moneda_(resp.totalCompra) + '.';
+        registrarRendimientoOperacion_('registrarCompraQTAS', resp.performance);
+        if (resp.compraReciente) {
+          catalogoCompras.comprasRecientes = [resp.compraReciente]
+            .concat((catalogoCompras.comprasRecientes || []).filter(row => String(row.compraId) !== String(resp.compraReciente.compraId))).slice(0, 12);
+          renderComprasRecientes();
+        }
+        if (resp.pendienteCuadre) cargarCuadresCompras_();
+      }
+      // El trigger agrupa trabajos. Solo usar el navegador como respaldo si
+      // la cuenta no pudo programar el trigger; nunca disparar el worker por cada alta.
+      if (resp.postProceso && resp.postProceso.queued && resp.postProceso.scheduled === false) {
+        solicitarPostProcesoRespaldoQTAS_(item.tipo);
+      }
+    }
+
+    const temporizadoresPostProcesoQTAS_ = {};
+    function solicitarPostProcesoRespaldoQTAS_(tipo) {
+      clearTimeout(temporizadoresPostProcesoQTAS_[tipo]);
+      temporizadoresPostProcesoQTAS_[tipo] = setTimeout(() => {
+        if (colaAltasQTAS_.items.some(row => row.estado !== 'revisar')) {
+          solicitarPostProcesoRespaldoQTAS_(tipo);
+          return;
+        }
+        const rpc = google.script.run
+          .withSuccessHandler(resp => {
+            if (resp && (resp.deferred || resp.pending > 0 || resp.ok === false)) solicitarPostProcesoRespaldoQTAS_(tipo);
+          })
+          .withFailureHandler(error => {
+            console.warn('Postproceso pendiente de reintento.', error);
+            solicitarPostProcesoRespaldoQTAS_(tipo);
+          });
+        if (tipo === 'venta') rpc.procesarColaPostVentaQTAS();
+        else rpc.procesarColaPostCompraQTAS();
+      }, 60000);
+    }
+
+    function descartarAltaQTAS_(id) {
+      if (confirm('¿Descartar los datos locales? Esto no elimina ninguna operacion del servidor.')) colaAltasQTAS_.retirar(id);
+    }
+
+    function recuperarAltaQTAS_(id) {
+      const item = colaAltasQTAS_.items.find(row => row.id === id && row.estado === 'revisar');
+      if (!item) return;
+      if (item.tipo === 'venta' ? edicionVenta : edicionCompra) {
+        alert('Cancela la edicion actual antes de recuperar un registro.');
+        return;
+      }
+      if (!confirm('Verifica primero en el historial si ya se registro. Recuperar reemplaza el formulario actual, pero no reenvia los datos. ¿Continuar?')) return;
+      const p = item.payload;
+      if (item.tipo === 'venta') {
+        limpiarFormulario();
+        document.getElementById('fechaVenta').value = p.fechaVenta;
+        document.getElementById('clienteId').value = p.cliente.clienteId || '';
+        document.getElementById('nombre').value = p.cliente.nombre;
+        document.getElementById('comentarioVenta').value = p.comentarioVenta || '';
+        document.getElementById('pendienteCuadreVenta').checked = Boolean(p.pendienteCuadre);
+        seleccionarTipoEntregaVenta_(p.tipoEntrega || '');
+        document.getElementById('productos').innerHTML = '';
+        p.lineas.forEach(linea => {
+          agregarProducto();
+          const card = document.querySelector('#productos .producto-linea:last-child');
+          const sel = card.querySelector('.producto');
+          sel.value = linea.producto;
+          actualizarProducto(sel, true);
+          card.querySelector('.cantidad').value = linea.cantidad;
+          card.querySelector('.precioVendidoUnitario').value = linea.precioVendidoUnitario;
+          card.querySelector('.precioVendidoUnitario').dataset.manual = 'true';
+          card.querySelector('.descuentoLinea').value = linea.descuentoLinea;
+          card.querySelector('.comentarioLinea').value = linea.comentarioLinea || '';
+        });
+        document.getElementById('pagos').innerHTML = '';
+        p.pagos.forEach(pago => {
+          agregarPago();
+          const card = document.querySelector('#pagos .pago-linea:last-child');
+          card.querySelector('.medio').value = pago.medio;
+          card.querySelector('.monto').value = pago.monto;
+          card.querySelector('.comentarioPago').value = pago.comentarioPago || '';
+        });
+        recalcular();
+        document.getElementById('estado').innerText = 'Registro recuperado. Verifica que no exista antes de guardar.';
+      } else {
+        limpiarFormularioCompra();
+        document.getElementById('fechaCompra').value = p.fechaCompra;
+        document.getElementById('proveedorCompra').value = p.proveedor;
+        document.getElementById('comentarioCompra').value = p.comentarioCompra || '';
+        document.getElementById('pendienteCuadreCompra').checked = Boolean(p.pendienteCuadre);
+        document.getElementById('medioPagoCompra').value = p.medioPago;
+        document.getElementById('origenFondosCompra').value = p.origenFondos || '';
+        document.getElementById('lineasCompra').innerHTML = '';
+        p.lineas.forEach(linea => {
+          agregarLineaCompra();
+          const card = document.querySelector('#lineasCompra .compra-linea:last-child');
+          card.querySelector('.tipoItem').value = linea.tipoItem;
+          sincronizarSelectorItemCompra_(card, linea.item);
+          card.querySelector('.cantidad').value = linea.cantidad;
+          card.querySelector('.unidad').value = linea.unidad;
+          card.querySelector('.costoTotalLinea').value = linea.costoTotalLinea;
+          card.querySelector('.impactaCosto').value = String(linea.impactaCosto);
+          card.querySelector('.comentarioLinea').value = linea.comentarioLinea || '';
+        });
+        actualizarEstadoOrigenFondosCompra();
+        recalcularCompra();
+        document.getElementById('estadoCompra').innerText = 'Registro recuperado. Verifica que no exista antes de guardar.';
+      }
+      colaAltasQTAS_.retirar(id);
+    }
+
+    window.addEventListener('beforeunload', event => {
+      if (!colaAltasQTAS_.items.length) return;
+      event.preventDefault();
+      event.returnValue = '';
+    });
+    function restaurarColaAltasQTAS_() {
+      try {
+        const rows = JSON.parse(sessionStorage.getItem(CLAVE_COLA_ALTAS_QTAS_) || '[]');
+        if (Array.isArray(rows) && rows.length) colaAltasQTAS_.restaurar(rows);
+      } catch (_) {}
+    }
+
     function guardarVenta() {
       const clienteCoincidente = buscarClienteCoincidente(document.getElementById('nombre').value.trim());
       if (clienteCoincidente && clienteCoincidente.clienteId) {
@@ -2995,6 +3227,12 @@
       }
       const guardarButton = document.getElementById('guardarVentaBtn');
       if (guardarButton && guardarButton.disabled) return;
+      if (!esEdicion) {
+        payload.procesarPostVentaSincrono = false;
+        if (!colaAltasQTAS_.agregar('venta', payload)) { alert('Hay 20 registros pendientes de confirmar o revisar.'); return; }
+        limpiarFormulario();
+        return;
+      }
       if (guardarButton) guardarButton.disabled = true;
       document.getElementById('estado').innerText = 'Registrando venta...';
 
@@ -3011,39 +3249,19 @@
             registrarRendimientoOperacion_('editarVentaQTAS', resp.performance);
             if (!resp.selective) cargarPaneles();
             else if (resp.mediosCambiados || resp.pendienteCuadre) cargarCuadresPendientes_(++cargaVentasRecientesId);
-            if (resp.postProceso && resp.postProceso.queued) solicitarProcesamientoPostVenta_();
+            if (resp.postProceso && resp.postProceso.queued && resp.postProceso.scheduled === false) solicitarPostProcesoRespaldoQTAS_('venta');
             return;
           }
-          sincronizarClienteCatalogoLocal_(resp.clienteId, resp.nombre);
-          const dashboard = resp.dashboard || construirDashboardLocalTrasVenta_(resp);
-          document.getElementById('estado').innerText =
-            'Venta V' + resp.ventaId + ' registrada. Total ' + moneda_(resp.totalVenta) +
-            '. Saldo ' + moneda_(resp.saldo) + '.';
-          registrarRendimientoOperacion_('registrarVentaQTAS', resp.performance);
-          limpiarFormulario();
-          aplicarDashboardVentas_(dashboard);
-          if (resp.pendienteCuadre) cargarCuadresPendientes_(++cargaVentasRecientesId);
-          if (guardarButton) guardarButton.disabled = false;
-          if (resp.postProceso && resp.postProceso.queued) {
-            solicitarProcesamientoPostVenta_();
-          }
+
         })
         .withFailureHandler(err => {
           document.getElementById('estado').innerText = construirMensajeEstadoError_('No se pudo guardar la venta', err);
           if (guardarButton) guardarButton.disabled = false;
         })
         ;
-      if (esEdicion) ejecutor.editarVentaQTAS(payload);
-      else ejecutor.registrarVentaQTAS(payload);
+      ejecutor.editarVentaQTAS(payload);
     }
 
-    function solicitarProcesamientoPostVenta_() {
-      google.script.run
-        .withFailureHandler(error => {
-          console.warn('El postproceso de venta quedo programado para reintento.', error);
-        })
-        .procesarColaPostVentaQTAS();
-    }
 
     function limpiarFormulario() {
       document.getElementById('clienteId').value = '';
@@ -4086,6 +4304,12 @@
         payload.compraId = edicionCompra.compraId;
         payload.version = edicionCompra.version;
       }
+      if (!esEdicion) {
+        payload.procesarPostCompraSincrono = false;
+        if (!colaAltasQTAS_.agregar('compra', payload)) { alert('Hay 20 registros pendientes de confirmar o revisar.'); return; }
+        limpiarFormularioCompra();
+        return;
+      }
       if (guardarButton) guardarButton.disabled = true;
       document.getElementById('estadoCompra').innerText = 'Registrando compra...';
 
@@ -4106,42 +4330,19 @@
               renderComprasRecientes();
             } else cargarCatalogoCompras(false);
             if (resp.selective && resp.pendienteCuadre) cargarCuadresCompras_();
-            if (resp.postProceso && resp.postProceso.queued) solicitarProcesamientoPostCompra_();
+            if (resp.postProceso && resp.postProceso.queued && resp.postProceso.scheduled === false) solicitarPostProcesoRespaldoQTAS_('compra');
             return;
           }
-          if (resp.pendienteCuadre) cargarCuadresCompras_();
-          document.getElementById('estadoCompra').innerText =
-            'Compra C' + resp.compraId + ' registrada. Total ' + moneda_(resp.totalCompra) + '.';
-          limpiarFormularioCompra();
-          if (resp.compraReciente) {
-            catalogoCompras.comprasRecientes = [resp.compraReciente]
-              .concat((catalogoCompras.comprasRecientes || []).filter(item =>
-                String(item.compraId) !== String(resp.compraReciente.compraId)
-              ))
-              .slice(0, 12);
-            renderComprasRecientes();
-          }
-          if (guardarButton) guardarButton.disabled = false;
-          if (resp.postProceso && resp.postProceso.queued) {
-            solicitarProcesamientoPostCompra_();
-          }
+
         })
         .withFailureHandler(err => {
           document.getElementById('estadoCompra').innerText = construirMensajeEstadoError_('No se pudo guardar la compra', err);
           if (guardarButton) guardarButton.disabled = false;
         })
         ;
-      if (esEdicion) ejecutor.editarCompraQTAS(payload);
-      else ejecutor.registrarCompraQTAS(payload);
+      ejecutor.editarCompraQTAS(payload);
     }
 
-    function solicitarProcesamientoPostCompra_() {
-      google.script.run
-        .withFailureHandler(error => {
-          console.warn('El postproceso de compra quedo programado para reintento.', error);
-        })
-        .procesarColaPostCompraQTAS();
-    }
 
     function limpiarFormularioCompra() {
       document.getElementById('fechaCompra').value = catalogoCompras.hoy || fechaHoyLocal_();
