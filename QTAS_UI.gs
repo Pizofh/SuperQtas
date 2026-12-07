@@ -297,6 +297,7 @@ function getPanelesHistorialQTAS() {
     deudores: serializarDeudoresDashboardQTAS_(construirDeudoresQTAS_(estado)),
     enviosPendientes: construirEnviosPendientesQTAS_(estado, seguimientos),
     cuadresPendientes: construirCuadresPendientesQTAS_(estado, ss, { pagos: pagos, seguimientos: seguimientos }),
+    cuadresComprasPendientes: construirCuadresComprasPendientesQTAS_(ss),
     ventasRecientes: listarVentasRecientesDirectasQTAS_(ss, ventas)
   };
 }
