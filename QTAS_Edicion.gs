@@ -47,11 +47,12 @@ function obtenerCompraParaEdicionQTAS(payload) {
   const detalle = leerObjetos_(ss.getSheetByName(QTAS.sheets.compraDetalle))
     .filter(row => numero_(row.Compra_ID) === compraId && !esRegistroAnulado_(row.Estado_Registro))
     .sort((a, b) => texto_(a.Compra_Detalle_ID).localeCompare(texto_(b.Compra_Detalle_ID)));
-  const origen = leerObjetos_(ss.getSheetByName(QTAS.sheets.compraOrigenesFondos))
-    .find(row => numero_(row.Compra_ID) === compraId);
+  const origenes = leerObjetos_(ss.getSheetByName(QTAS.sheets.compraOrigenesFondos))
+    .filter(row => numero_(row.Compra_ID) === compraId);
+  const origen = origenes[0];
   return {
     ok: true, compraId: compraId,
-    version: versionOperacionEdicionQTAS_(compra, detalle, []),
+    version: versionOperacionEdicionQTAS_(compra, detalle, origenes),
     fechaCompra: fechaInput_(compra.Fecha_Compra),
     proveedor: texto_(compra.Proveedor),
     medioPago: texto_(compra.Medio_Pago),
@@ -68,6 +69,21 @@ function obtenerCompraParaEdicionQTAS(payload) {
 }
 
 function editarCompraQTAS(payload) {
+  const performance = crearPerfilRendimientoQTAS_('editarCompraQTAS');
+  try {
+    if (!payload || !texto_(payload.version) || numero_(payload.compraId) <= 0) throw new Error('Abre primero la compra desde Editar.');
+    validarCompraQTAS_(payload);
+    const result = intentarEdicionCompraAdministrativaQTAS_(payload, performance) ||
+      medirBloqueRendimientoQTAS_(performance, 'edicionEstructural', () => editarCompraCompletaQTAS_(payload));
+    result.performance = finalizarPerfilRendimientoQTAS_(performance, { selective: Boolean(result.selective) });
+    return result;
+  } catch (error) {
+    finalizarPerfilRendimientoQTAS_(performance, { error: error.message });
+    throw error;
+  }
+}
+
+function editarCompraCompletaQTAS_(payload) {
   const compraId = numero_(payload && payload.compraId);
   const version = texto_(payload && payload.version);
   if (!version || compraId <= 0) throw new Error('Abre primero la compra desde Editar.');
@@ -96,7 +112,8 @@ function editarCompraQTAS(payload) {
     const anteriores = leerObjetosConMeta_(detalleSheet)
       .filter(row => numero_(row.Compra_ID) === compraId && !esRegistroAnulado_(row.Estado_Registro))
       .sort((a, b) => texto_(a.Compra_Detalle_ID).localeCompare(texto_(b.Compra_Detalle_ID)));
-    if (!original || versionOperacionEdicionQTAS_(original, anteriores, []) !== version) {
+    const prevOrigen = leerObjetosConMeta_(origenSheet).filter(row => numero_(row.Compra_ID) === compraId);
+    if (!original || versionOperacionEdicionQTAS_(original, anteriores, prevOrigen) !== version) {
       throw new Error('La compra cambio desde que abriste el editor. Recarga antes de continuar.');
     }
     const medioPago = normalizarMedioPagoQTAS_(payload.medioPago);
@@ -122,7 +139,6 @@ function editarCompraQTAS(payload) {
       origenFondos: normalizarOrigenFondosQTAS_(payload.origenFondos),
       lineas: nuevas, comentarioCompra: texto_(payload.comentarioCompra)
     });
-    const prevOrigen = leerObjetosConMeta_(origenSheet).filter(row => numero_(row.Compra_ID) === compraId);
     const actualizada = Object.assign({}, original, {
       Fecha_Compra: fechaCompra, Proveedor: texto_(payload.proveedor),
       Items_Resumen: resumenItemsCompraQTAS_(nuevas),
@@ -189,6 +205,21 @@ function obtenerVentaParaEdicionQTAS(payload) {
 }
 
 function editarVentaQTAS(payload) {
+  const performance = crearPerfilRendimientoQTAS_('editarVentaQTAS');
+  try {
+    if (!payload || !texto_(payload.version) || numero_(payload.ventaId) <= 0) throw new Error('Abre primero la venta desde Editar.');
+    validarVenta_(payload);
+    const result = intentarEdicionVentaAdministrativaQTAS_(payload, performance) ||
+      medirBloqueRendimientoQTAS_(performance, 'edicionEstructural', () => editarVentaCompletaQTAS_(payload));
+    result.performance = finalizarPerfilRendimientoQTAS_(performance, { selective: Boolean(result.selective) });
+    return result;
+  } catch (error) {
+    finalizarPerfilRendimientoQTAS_(performance, { error: error.message });
+    throw error;
+  }
+}
+
+function editarVentaCompletaQTAS_(payload) {
   const ventaId = numero_(payload && payload.ventaId);
   const version = texto_(payload && payload.version);
   if (!version || ventaId <= 0) throw new Error('Abre primero la venta desde Editar.');
@@ -226,7 +257,7 @@ function editarVentaQTAS(payload) {
     if ((payload.pagos || []).length !== pagosAnteriores.length) {
       throw new Error('No agregues ni quites pagos en Editar; usa el modulo de pagos pendientes.');
     }
-    const pagosPreparadosInput = (payload.pagos || []).map((pago, index) =>
+    const pagosPreparadosInput = ordenarPagosEdicionQTAS_(payload.pagos || [], pagosAnteriores).map((pago, index) =>
       Object.assign({}, pago, { fechaPago: pagosAnteriores[index].Fecha_Pago })
     );
     const ahora = new Date();
@@ -258,7 +289,7 @@ function editarVentaQTAS(payload) {
     const total = redondear_(sumar_(preparadas.map(row => row.subtotalNeto)));
     if (pagados.totalPagado > total + 0.009) throw new Error('Los pagos exceden el nuevo total.');
     const producciones = leerObjetos_(ss.getSheetByName(QTAS.sheets.producciones))
-      .filter(row => texto_(row.Comentario_Produccion).indexOf('Produccion automatica por venta V' + ventaId) >= 0);
+      .filter(row => texto_(row.Comentario_Produccion).split(' | ')[0].replace(/^Produccion automatica por venta V/, '').split(',').map(texto_).includes(String(ventaId)));
     const stockHaCambiado = anteriores.length !== nuevos.length || anteriores.some((row, index) =>
       texto_(row.Producto_Estandar) !== texto_(nuevos[index].Producto_Estandar) ||
       texto_(row.Unidad) !== texto_(nuevos[index].Unidad) ||
@@ -305,4 +336,210 @@ function editarVentaQTAS(payload) {
       postProceso: postProceso
     };
   });
+}
+
+
+// Edicion selectiva: los campos administrativos no requieren copiar el libro
+// ni regenerar datos derivados. Las ediciones estructurales conservan la ruta
+// original, incluyendo su backup verificado y protecciones destructivas.
+function igualesEdicionQTAS_(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function proyeccionLineaVentaEdicionQTAS_(row) {
+  return [texto_(row.Producto_Estandar), numero_(row.Cantidad), texto_(row.Unidad),
+    numero_(row.Precio_Vendido_Unitario), numero_(row.Descuento_Linea), texto_(row.Comentario_Linea)];
+}
+
+function proyeccionInputLineaVentaEdicionQTAS_(row) {
+  return [texto_(row.producto), numero_(row.cantidad), texto_(row.unidad),
+    numero_(row.precioVendidoUnitario), numero_(row.descuentoLinea), texto_(row.comentarioLinea)];
+}
+
+function ventaEdicionAdministrativaQTAS_(original, detalle, pagos, payload) {
+  return fechaInput_(original.Fecha_Venta) === texto_(payload.fechaVenta) &&
+    texto_(original.Cliente_ID) === texto_(payload.cliente.clienteId) &&
+    texto_(original.Nombre) === texto_(payload.cliente.nombre) &&
+    igualesEdicionQTAS_(detalle.map(proyeccionLineaVentaEdicionQTAS_),
+      payload.lineas.map(proyeccionInputLineaVentaEdicionQTAS_)) &&
+    pagos.length === (payload.pagos || []).length &&
+    pagos.every((row, i) => numero_(row.Monto_Pago) === numero_(payload.pagos[i].monto));
+}
+
+function compraEdicionSoloMedioQTAS_(original, detalle, origenes, payload) {
+  const proyectar = row => [normalizarTipoCompraItemQTAS_(row.Tipo_Item), texto_(row.Item),
+    numero_(row.Cantidad), texto_(row.Unidad), numero_(row.Costo_Total_Linea),
+    estaActivo_(row.Impacta_Costo), texto_(row.Comentario_Linea)];
+  const proyectarInput = row => [normalizarTipoCompraItemQTAS_(row.tipoItem), texto_(row.item),
+    numero_(row.cantidad), texto_(row.unidad), numero_(row.costoTotalLinea),
+    row.impactaCosto === true, texto_(row.comentarioLinea)];
+  // No reinterpretar un cuadre manual con varios origenes como regla automatica.
+  const origen = texto_(origenes[0] && origenes[0].Origen_Fondos);
+  return fechaInput_(original.Fecha_Compra) === texto_(payload.fechaCompra) &&
+    texto_(original.Proveedor) === texto_(payload.proveedor) &&
+    texto_(original.Comentario_Compra) === texto_(payload.comentarioCompra) &&
+    normalizarOrigenFondosQTAS_(origen) === normalizarOrigenFondosQTAS_(payload.origenFondos) &&
+    igualesEdicionQTAS_(detalle.map(proyectar), payload.lineas.map(proyectarInput));
+}
+
+function agregarCambioCeldaEdicionQTAS_(plan, sheet, row, field, value) {
+  const before = row[field];
+  if (igualesEdicionQTAS_(before, value)) return;
+  const col = getHeaders_(sheet).indexOf(field) + 1;
+  if (!col || !Number.isInteger(row.__rowNumber) || row.__rowNumber < 2) {
+    throw new Error('No se pudo localizar el campo de la edicion: ' + field);
+  }
+  plan.push({ range: sheet.getRange(row.__rowNumber, col), before: before, after: value });
+}
+
+function aplicarCambiosCeldasEdicionQTAS_(plan) {
+  // Comprobar todos los destinos antes de escribir. No borrar filas ni rangos.
+  plan.forEach(change => {
+    if (!igualesEdicionQTAS_(change.range.getValue(), change.before)) {
+      throw new Error('El registro cambio durante la edicion. Recarga antes de continuar.');
+    }
+    if (change.range.getFormula()) throw new Error('No se puede editar una celda con formula.');
+  });
+  const attempted = [];
+  try {
+    plan.forEach(change => {
+      attempted.push(change);
+      change.range.setValue(change.after);
+    });
+    if (attempted.length) SpreadsheetApp.flush();
+  } catch (error) {
+    // Recuperacion de mejor esfuerzo, sin sobrescribir cambios de terceros.
+    let rollbackFailed = false;
+    attempted.reverse().forEach(change => {
+      try {
+        const current = change.range.getValue();
+        if (igualesEdicionQTAS_(current, change.after)) change.range.setValue(change.before);
+        else if (!igualesEdicionQTAS_(current, change.before)) rollbackFailed = true;
+      } catch (rollbackError) { rollbackFailed = true; }
+    });
+    try { SpreadsheetApp.flush(); } catch (flushError) { rollbackFailed = true; }
+    if (rollbackFailed) throw new Error('No se pudo confirmar la recuperacion de la edicion. Revisa el registro antes de reintentar.');
+    throw error;
+  }
+}
+
+function medioPagoValidoEdicionQTAS_(medio, anterior, activos) {
+  const value = normalizarMedioPagoQTAS_(medio);
+  if (!value || (value !== texto_(anterior) && !activos.some(row =>
+    row.activo && normalizarClaveTexto_(row.medioPago) === normalizarClaveTexto_(value)))) {
+    throw new Error('Medio de pago inactivo o invalido.');
+  }
+  return value;
+}
+
+function ordenarPagosEdicionQTAS_(inputs, anteriores) {
+  if (inputs.length !== anteriores.length) {
+    throw new Error('No agregues ni quites pagos en Editar; usa el modulo de pagos pendientes.');
+  }
+  if (!inputs.length) return [];
+  if (inputs.length === 1 && !texto_(inputs[0].pagoId)) return inputs;
+  const byId = new Map();
+  inputs.forEach(input => {
+    const id = texto_(input.pagoId);
+    if (!id || byId.has(id)) throw new Error('Identificadores de pago faltantes o duplicados. Reabre el editor.');
+    byId.set(id, input);
+  });
+  return anteriores.map(row => {
+    const input = byId.get(texto_(row.Pago_ID));
+    if (!input) throw new Error('El pago no pertenece a la venta. Reabre el editor.');
+    return input;
+  });
+}
+
+function intentarEdicionVentaAdministrativaQTAS_(payload, performance) {
+  return withScriptLock_('editar venta selectiva', () => {
+    const ss = validarModeloSoloLecturaQTAS_({
+      sheetNames: [QTAS.sheets.ventas, QTAS.sheets.detalle, QTAS.sheets.pagos], validarConfig: false
+    });
+    const id = numero_(payload.ventaId);
+    const ventasSheet = ss.getSheetByName(QTAS.sheets.ventas);
+    const pagosSheet = ss.getSheetByName(QTAS.sheets.pagos);
+    if (!listarVentasRecientesDirectasQTAS_(ss).some(row => row.ventaId === id)) {
+      throw new Error('La venta ya no esta entre las recientes.');
+    }
+    const original = leerObjetosConMeta_(ventasSheet).find(row =>
+      numero_(row.Venta_ID) === id && !esRegistroAnulado_(row.Estado_Registro));
+    const detalle = leerObjetosConMeta_(ss.getSheetByName(QTAS.sheets.detalle)).filter(row =>
+      numero_(row.Venta_ID) === id && !esRegistroAnulado_(row.Estado_Registro))
+      .sort((a,b) => texto_(a.Detalle_ID).localeCompare(texto_(b.Detalle_ID)));
+    const pagos = leerObjetosConMeta_(pagosSheet).filter(row =>
+      numero_(row.Venta_ID) === id && !esRegistroAnulado_(row.Estado_Registro))
+      .sort((a,b) => texto_(a.Pago_ID).localeCompare(texto_(b.Pago_ID)));
+    if (!original || versionOperacionEdicionQTAS_(original, detalle, pagos) !== texto_(payload.version)) {
+      throw new Error('La venta cambio desde que abriste el editor. Recarga antes de continuar.');
+    }
+    payload = Object.assign({}, payload, { pagos: ordenarPagosEdicionQTAS_(payload.pagos || [], pagos) });
+    if (!ventaEdicionAdministrativaQTAS_(original, detalle, pagos, payload)) return null;
+    const plan = [];
+    agregarCambioCeldaEdicionQTAS_(plan, ventasSheet, original, 'Comentario_Venta', texto_(payload.comentarioVenta));
+    const mediosCambiados = pagos.some((row, i) =>
+      normalizarMedioPagoQTAS_(payload.pagos[i].medio) !== texto_(row.Medio_Pago));
+    const activos = mediosCambiados ? leerMediosPagoConfiguradosQTAS_() : [];
+    let distribucionSheet, distribuciones;
+    if (mediosCambiados) {
+      validarModeloSoloLecturaQTAS_({ sheetNames: [QTAS.sheets.distribucionIngresos], validarConfig: false });
+      distribucionSheet = ss.getSheetByName(QTAS.sheets.distribucionIngresos);
+      distribuciones = leerObjetosConMeta_(distribucionSheet).filter(row => numero_(row.Venta_ID) === id);
+    }
+    pagos.forEach((row,i) => {
+      const input = payload.pagos[i];
+      const medio = medioPagoValidoEdicionQTAS_(input.medio, row.Medio_Pago, activos);
+      if (medio !== texto_(row.Medio_Pago)) {
+        const matches = distribuciones.filter(d => texto_(d.Distribucion_ID) === 'DP-' + texto_(row.Pago_ID)
+          && texto_(d.Pago_ID) === texto_(row.Pago_ID) && texto_(d.Fuente_Tipo) === 'Pago');
+        if (matches.length !== 1 || esRegistroAnulado_(matches[0].Estado_Registro)) {
+          throw new Error('Distribucion del pago inconsistente. Reconciliar antes de editar.');
+        }
+        agregarCambioCeldaEdicionQTAS_(plan, pagosSheet, row, 'Medio_Pago', medio);
+        agregarCambioCeldaEdicionQTAS_(plan, distribucionSheet, matches[0], 'Medio_Pago', medio);
+      }
+      agregarCambioCeldaEdicionQTAS_(plan, pagosSheet, row, 'Comentario_Pago', texto_(input.comentarioPago));
+    });
+    medirBloqueRendimientoQTAS_(performance, 'escriturasSelectivas', () => aplicarCambiosCeldasEdicionQTAS_(plan));
+    limpiarCachesEjecucionQTAS_();
+    return { ok: true, ventaId: id, clienteId: texto_(original.Cliente_ID), nombre: texto_(original.Nombre),
+      totalVenta: numero_(original.Total_Venta), totalPagado: numero_(original.Total_Pagado),
+      saldo: numero_(original.Saldo), selective: true, sinCambios: plan.length === 0,
+      postProceso: { queued: false }, cambiosCeldas: plan.length };
+  }, performance);
+}
+
+function intentarEdicionCompraAdministrativaQTAS_(payload, performance) {
+  return withScriptLock_('editar compra selectiva', () => {
+    const ss = validarModeloSoloLecturaQTAS_({
+      sheetNames: [QTAS.sheets.compras, QTAS.sheets.compraDetalle, QTAS.sheets.compraOrigenesFondos],
+      validarConfig: false
+    });
+    const id = numero_(payload.compraId);
+    const comprasSheet = ss.getSheetByName(QTAS.sheets.compras);
+    if (!listarComprasRecientesQTAS_().some(row => row.compraId === id)) {
+      throw new Error('La compra ya no esta entre las recientes.');
+    }
+    const original = leerObjetosConMeta_(comprasSheet).find(row =>
+      numero_(row.Compra_ID) === id && !esRegistroAnulado_(row.Estado_Registro));
+    const detalle = leerObjetosConMeta_(ss.getSheetByName(QTAS.sheets.compraDetalle)).filter(row =>
+      numero_(row.Compra_ID) === id && !esRegistroAnulado_(row.Estado_Registro))
+      .sort((a,b) => texto_(a.Compra_Detalle_ID).localeCompare(texto_(b.Compra_Detalle_ID)));
+    const origenes = leerObjetosConMeta_(ss.getSheetByName(QTAS.sheets.compraOrigenesFondos))
+      .filter(row => numero_(row.Compra_ID) === id);
+    if (!original || versionOperacionEdicionQTAS_(original, detalle, origenes) !== texto_(payload.version)) {
+      throw new Error('La compra cambio desde que abriste el editor. Recarga antes de continuar.');
+    }
+    if (!compraEdicionSoloMedioQTAS_(original, detalle, origenes, payload)) return null;
+    const plan = [];
+    const medio = medioPagoValidoEdicionQTAS_(payload.medioPago, original.Medio_Pago,
+      normalizarMedioPagoQTAS_(payload.medioPago) === texto_(original.Medio_Pago) ? [] : leerMediosPagoConfiguradosQTAS_());
+    agregarCambioCeldaEdicionQTAS_(plan, comprasSheet, original, 'Medio_Pago', medio);
+    medirBloqueRendimientoQTAS_(performance, 'escriturasSelectivas', () => aplicarCambiosCeldasEdicionQTAS_(plan));
+    limpiarCachesEjecucionQTAS_();
+    return { ok: true, compraId: id, totalCompra: numero_(original.Total_Compra),
+      selective: true, sinCambios: plan.length === 0, cambiosCeldas: plan.length,
+      postProceso: { queued: false }, compraReciente: resumenCompraRecienteQTAS_(
+        Object.assign({}, original, { Medio_Pago: medio }), leerOrigenesFondosPorCompraQTAS_()[id]) };
+  }, performance);
 }
