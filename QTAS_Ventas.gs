@@ -555,6 +555,7 @@ function encolarPostProcesoVentaQTAS_(payload) {
     pendientes.push({
       spreadsheetId: spreadsheetId,
       ventaId: ventaId,
+      soloCostos: settings.soloCostos === true,
       queuedAt: new Date().toISOString()
     });
     guardarColaPostVentaQTAS_(pendientes);
@@ -618,8 +619,9 @@ function procesarColaPostVentaQTAS() {
         index[numero_(item.ventaId)] = true;
         return index;
       }, {});
-      const detalleRows = leerObjetos_(detalleSheet).filter(row => ventaIds[numero_(row.Venta_ID)]);
-      const resultado = procesarPostVentaDetalleQTAS_(ss, detalleRows, new Date());
+      const detalleRows = leerObjetos_(detalleSheet).filter(row => ventaIds[numero_(row.Venta_ID)] && !esRegistroAnulado_(row.Estado_Registro));
+      const idsInventario = new Set(ventas.filter(item => item.soloCostos !== true).map(item => numero_(item.ventaId)));
+      const resultado = procesarPostVentaDetalleQTAS_(ss, detalleRows, new Date(), { detalleInventario: detalleRows.filter(row => idsInventario.has(numero_(row.Venta_ID))) });
       const completado = resultado.analiticaCostos.ok && resultado.inventario.ok;
       if (!completado) {
         ventas.forEach(item => reintentos.push(item));
@@ -634,6 +636,7 @@ function procesarColaPostVentaQTAS() {
       });
     });
 
+    SpreadsheetApp.flush();
     const pendientesSiguientes = reintentos.concat(restantes);
     guardarColaPostVentaQTAS_(pendientesSiguientes);
     if (pendientesSiguientes.length) programarColaPostVentaQTAS_();
@@ -657,7 +660,7 @@ function procesarColaPostVentaQTAS() {
   }
 }
 
-function procesarPostVentaDetalleQTAS_(ss, detalleRows, ahora) {
+function procesarPostVentaDetalleQTAS_(ss, detalleRows, ahora, options) {
   let analiticaCostos;
   let inventario;
 
@@ -677,10 +680,11 @@ function procesarPostVentaDetalleQTAS_(ss, detalleRows, ahora) {
   }
 
   try {
-    inventario = sincronizarInventarioDesdeVentaQTAS_({
+    const detalleInventario = options && options.detalleInventario || detalleRows;
+    inventario = detalleInventario.length ? sincronizarInventarioDesdeVentaQTAS_({
       ss: ss,
-      detalleRows: detalleRows
-    });
+      detalleRows: detalleInventario
+    }) : { ok: true, skipped: true, movimientos: 0 };
   } catch (error) {
     Logger.log(`No se pudo sincronizar inventario desde venta: ${error.message}`);
     inventario = {
