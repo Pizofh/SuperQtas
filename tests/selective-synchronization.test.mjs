@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 
-const ctx = vm.createContext({ Date, Session: { getScriptTimeZone: () => 'UTC' },
+const ctx = vm.createContext({ Date, SpreadsheetApp: { flush() {} }, Session: { getScriptTimeZone: () => 'UTC' },
   Utilities: { formatDate: value => value.toISOString().slice(0,10) } });
 vm.runInContext(fs.readFileSync(new URL('../QTAS_Utils.gs', import.meta.url), 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(new URL('../QTAS_CostosProducto.gs', import.meta.url), 'utf8'), ctx);
@@ -150,4 +150,60 @@ test('generacion de IDs rechaza encabezados ausentes', () => {
   ctx.limpiarCachesEjecucionQTAS_();
   assert.throws(()=>ctx.siguienteIdNumerico_(sheet,'ID'),/Falta columna/);
   assert.throws(()=>ctx.siguienteIdConPrefijo_(sheet,'ID','INV-',6),/Falta columna/);
+});
+
+test('fallo al actualizar saldo revierte el pago insertado', () => {
+  const pagos = mockSheet([['ID','Monto'],['P-1',20]]);
+  const ventas = mockSheet([['ID','Saldo'],[1,80],[2,50]]);
+  const pago = plan(pagos, [], [{ID:'P-2',Monto:30}]);
+  const saldo = plan(ventas, [rows(ventas)[0]], [{ID:1,Saldo:50}]);
+  const range = ventas.getRange;
+  ventas.getRange = (...args) => {
+    const r = range(...args);
+    if (args[0] === 2 && args[1] === 2) r.setValues = () => { throw Error('fallo simulado'); };
+    return r;
+  };
+  assert.throws(()=>ctx.ejecutarPlanesReversiblesQTAS_([pago,saldo]),/fallo simulado/);
+  assert.deepEqual(pagos.data,[['ID','Monto'],['P-1',20],['','']]);
+  assert.deepEqual(ventas.data,[['ID','Saldo'],[1,80],[2,50]]);
+  assert.equal(pagos.deletions.length,0);
+});
+
+test('fallo ambiguo despues de escribir restaura saldo y pago', () => {
+  const pagos = mockSheet([['ID','Monto'],['P-1',20]]);
+  const ventas = mockSheet([['ID','Saldo'],[1,80],[2,50]]);
+  const pago = plan(pagos, [], [{ID:'P-2',Monto:30}]);
+  const saldo = plan(ventas, [rows(ventas)[0]], [{ID:1,Saldo:50}]);
+  const range = ventas.getRange;
+  let fail = true;
+  ventas.getRange = (...args) => {
+    const r = range(...args);
+    if (args[0] === 2 && args[1] === 2) {
+      const set = r.setValues;
+      r.setValues = values => { set(values); if (fail) { fail=false; throw Error('respuesta perdida'); } };
+    }
+    return r;
+  };
+  assert.throws(()=>ctx.ejecutarPlanesReversiblesQTAS_([pago,saldo]),/respuesta perdida/);
+  assert.deepEqual(pagos.data,[['ID','Monto'],['P-1',20],['','']]);
+  assert.deepEqual(ventas.data,[['ID','Saldo'],[1,80],[2,50]]);
+});
+
+test('recuperacion no sobrescribe un valor ajeno y avisa de inconsistencia', () => {
+  const sheet = mockSheet([['ID','Saldo'],[1,80],[2,50]]);
+  const pending = plan(sheet, rows(sheet), [{ID:1,Saldo:60},{ID:2,Saldo:40}]);
+  const range = sheet.getRange;
+  sheet.getRange = (...args) => {
+    const r = range(...args);
+    if (args[0] === 3 && args[1] === 2) r.setValues = () => { sheet.data[1][1]=99; throw Error('fallo'); };
+    return r;
+  };
+  assert.throws(()=>ctx.ejecutarPlanesReversiblesQTAS_([pending]),/No se pudo confirmar/);
+  assert.deepEqual(sheet.data,[['ID','Saldo'],[1,99],[2,50]]);
+});
+
+test('planes reversibles rechazan borrados fisicos antes de escribir', () => {
+  const sheet = mockSheet([['ID','Saldo'],[1,80]]);
+  assert.throws(()=>ctx.ejecutarPlanesReversiblesQTAS_([plan(sheet,rows(sheet),[])]),/Plan no reversible/);
+  assert.equal(sheet.deletions.length,0);
 });
