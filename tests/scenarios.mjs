@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 function ventaPayloadBase(overrides = {}) {
   return {
     fechaVenta: '2026-06-20',
@@ -72,6 +74,12 @@ function batchStep(functionName, ...parameters) {
     functionName,
     parameters
   };
+}
+
+// Apps Script API can reorder object keys on each response. Compare values
+// recursively, preserving row order, types, missing fields and array contents.
+export function assertSameSnapshotRows(ctx, actual, expected, message) {
+  ctx.assert(isDeepStrictEqual(actual, expected), message);
 }
 
 export const SCENARIOS = [
@@ -1757,20 +1765,18 @@ export const SCENARIOS = [
         const esperado = ctx.sheetRows(antes, hoja).map(row =>
           hoja === 'Pagos' || (hoja === 'Distribucion_Ingresos' && row.Fuente_Tipo === 'Pago')
             ? { ...row, Medio_Pago: nuevo } : row);
-        ctx.equal(JSON.stringify(ctx.sheetRows(despues, hoja)), JSON.stringify(esperado),
+        assertSameSnapshotRows(ctx, ctx.sheetRows(despues, hoja), esperado,
           'Cambio inesperado en ' + hoja);
       }
       const recargada = await ctx.call('obtenerVentaParaEdicionQTAS', { ventaId: venta.ventaId });
       const sinCambios = await ctx.call('editarVentaQTAS', recargada);
       ctx.assert(sinCambios.ok && sinCambios.sinCambios && sinCambios.cambiosCeldas === 0,
         'Guardar sin cambios debe ser una operacion vacia.');
-      let rechazo = false;
-      try { await ctx.call('editarVentaQTAS', payload); } catch (_) { rechazo = true; }
-      ctx.assert(rechazo, 'Una version anterior debe rechazarse.');
+      await ctx.expectError('editarVentaQTAS', [payload], 'La venta cambio desde que abriste el editor');
       const trasRechazo = await snapshotLigero(ctx, { sheetNames: hojasVenta });
       for (const hoja of hojasVenta) {
-        ctx.equal(JSON.stringify(ctx.sheetRows(trasRechazo, hoja)),
-          JSON.stringify(ctx.sheetRows(despues, hoja)), 'El rechazo no debe escribir en ' + hoja);
+        assertSameSnapshotRows(ctx, ctx.sheetRows(trasRechazo, hoja),
+          ctx.sheetRows(despues, hoja), 'El rechazo no debe escribir en ' + hoja);
       }
 
       await ctx.reset();
@@ -1790,7 +1796,7 @@ export const SCENARIOS = [
       for (const hoja of hojasCompra) {
         const esperado = ctx.sheetRows(antesCompra, hoja).map(row =>
           hoja === 'Compras' ? { ...row, Medio_Pago: nuevo } : row);
-        ctx.equal(JSON.stringify(ctx.sheetRows(despuesCompra, hoja)), JSON.stringify(esperado),
+        assertSameSnapshotRows(ctx, ctx.sheetRows(despuesCompra, hoja), esperado,
           'Cambio inesperado en ' + hoja);
       }
     }
@@ -1824,7 +1830,7 @@ export const SCENARIOS = [
       ctx.equal(String(pendientes[0].tipoEntrega), 'Recoge', 'Debe conservarse el seguimiento de entrega.');
       const despuesVenta = await snapshotLigero(ctx, { sheetNames: hojasVenta });
       for (const hoja of hojasVenta) {
-        ctx.equal(JSON.stringify(ctx.sheetRows(despuesVenta, hoja)), JSON.stringify(ctx.sheetRows(antesVenta, hoja)), 'El cuadre no debe modificar ' + hoja);
+        assertSameSnapshotRows(ctx, ctx.sheetRows(despuesVenta, hoja), ctx.sheetRows(antesVenta, hoja), 'El cuadre no debe modificar ' + hoja);
       }
 
       await ctx.reset();
@@ -1856,10 +1862,10 @@ export const SCENARIOS = [
       ctx.equal(comprasPendientes.length, 0, 'La compra cuadrada debe desaparecer de pendientes.');
       const despuesCompra = await snapshotLigero(ctx, { sheetNames: hojasCompra });
       for (const hoja of hojasCompra.filter(name => name !== 'Compra_Origenes_Fondos')) {
-        ctx.equal(JSON.stringify(ctx.sheetRows(despuesCompra, hoja)), JSON.stringify(ctx.sheetRows(antesCompra, hoja)), 'El cuadre no debe modificar ' + hoja);
+        assertSameSnapshotRows(ctx, ctx.sheetRows(despuesCompra, hoja), ctx.sheetRows(antesCompra, hoja), 'El cuadre no debe modificar ' + hoja);
       }
       const ajenas = state => ctx.sheetRows(state, 'Compra_Origenes_Fondos').filter(row => ctx.num(row.Compra_ID) === ctx.num(vecina.compraId));
-      ctx.equal(JSON.stringify(ajenas(despuesCompra)), JSON.stringify(ajenas(antesCompra)), 'El cuadre conserva las asignaciones de compras ajenas.');
+      assertSameSnapshotRows(ctx, ajenas(despuesCompra), ajenas(antesCompra), 'El cuadre conserva las asignaciones de compras ajenas.');
       const editorCompra = await ctx.call('obtenerCompraParaEdicionQTAS', { compraId: compra.compraId });
       ctx.equal(editorCompra.pendienteCuadre, false, 'El editor debe leer el cuadre resuelto.');
       const marcada = await ctx.call('editarCompraQTAS', { ...editorCompra, pendienteCuadre: true });
@@ -1868,7 +1874,7 @@ export const SCENARIOS = [
       ctx.equal(comprasPendientes.length, 1, 'Debe reabrirse un solo pendiente.');
       const final = await snapshotLigero(ctx, { sheetNames: hojasCompra });
       for (const hoja of hojasCompra) {
-        ctx.equal(JSON.stringify(ctx.sheetRows(final, hoja)), JSON.stringify(ctx.sheetRows(despuesCompra, hoja)), 'Marcar cuadre no debe modificar ' + hoja);
+        assertSameSnapshotRows(ctx, ctx.sheetRows(final, hoja), ctx.sheetRows(despuesCompra, hoja), 'Marcar cuadre no debe modificar ' + hoja);
       }
       const historial = await ctx.call('getPanelesHistorialQTAS');
       ctx.assert(historial.cuadresComprasPendientes.some(row => ctx.num(row.compraId) === ctx.num(compra.compraId)), 'El historial consolidado debe incluir la compra.');
@@ -1892,8 +1898,8 @@ export const SCENARIOS = [
       ctx.equal(ctx.num(resumenAjuste.diferenciaPendiente), 1000, 'Mostrar diferencia en el resumen.');
       ctx.assert(pendientesAjuste.some(row => ctx.num(row.compraId) === ctx.num(compra.compraId) && row.ajustePendiente),
         'El listado debe distinguir los ajustes.');
-      ctx.equal(JSON.stringify(ctx.sheetRows(fondosAjuste,'Compra_Origenes_Fondos')),
-        JSON.stringify(ctx.sheetRows(final,'Compra_Origenes_Fondos')), 'La correccion no debe redistribuir ningun aporte.');
+      assertSameSnapshotRows(ctx, ctx.sheetRows(fondosAjuste,'Compra_Origenes_Fondos'),
+        ctx.sheetRows(final,'Compra_Origenes_Fondos'), 'La correccion no debe redistribuir ningun aporte.');
       const compraCorregida = ctx.findRow(fondosAjuste,'Compras',row => ctx.num(row.Compra_ID) === ctx.num(compra.compraId));
       ctx.equal(ctx.num(compraCorregida.Total_Compra),4000,'Importe corregido.');
       await ctx.expectError('cuadrarFondosCompraQTAS', [{ compraId: compra.compraId,
@@ -1910,7 +1916,7 @@ export const SCENARIOS = [
           includeDashboard: false, includeCompras: false, includeConfig: false })
       ]);
       ctx.equal(pendientesFinales.length,0,'El ajuste resuelto desaparece de pendientes.');
-      ctx.equal(JSON.stringify(ajenas(fondosFinales)),JSON.stringify(ajenas(final)),'Conservar asignaciones de la compra vecina.');
+      assertSameSnapshotRows(ctx, ajenas(fondosFinales),ajenas(final),'Conservar asignaciones de la compra vecina.');
       const aportesFinales = ctx.sheetRows(fondosFinales,'Compra_Origenes_Fondos')
         .filter(row => ctx.num(row.Compra_ID) === ctx.num(compra.compraId));
       ctx.equal(aportesFinales.reduce((sum,row)=>sum+ctx.num(row.Monto_Asignado),0),4000,'Fondos finales coinciden con importe corregido.');
