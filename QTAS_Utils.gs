@@ -207,10 +207,15 @@ function ejecutarEliminacionFilasQTAS_(plan) {
 // Validar todo el plan antes de escribir. Mantener las filas supervivientes
 // y sus formulas; solo retirar identificadores que ya no pertenecen al conjunto.
 function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, idHeader) {
-  if (!sheet || !headers.includes(idHeader)) throw new Error('Falta el identificador de la sincronizacion.');
+  const keyHeaders = Array.isArray(idHeader) ? idHeader : [idHeader];
+  if (!sheet || !keyHeaders.length || keyHeaders.some(header => !headers.includes(header))) throw new Error('Falta el identificador de la sincronizacion.');
+  const keyOf = row => {
+    const values = keyHeaders.map(header => texto_(row[header]));
+    return values.every(Boolean) ? (values.length === 1 ? values[0] : JSON.stringify(values)) : '';
+  };
   const existentes = new Map();
   (anteriores || []).forEach(row => {
-    const id = texto_(row[idHeader]);
+    const id = keyOf(row);
     if (!id || existentes.has(id)) throw new Error('Identificador previo faltante o duplicado: ' + idHeader);
     existentes.set(id, row);
   });
@@ -219,7 +224,7 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
   const inserts = [];
   const newIds = [];
   (nuevas || []).forEach(row => {
-    const id = texto_(row[idHeader]);
+    const id = keyOf(row);
     if (!id || ids.has(id)) throw new Error('Identificador nuevo faltante o duplicado: ' + idHeader);
     ids.add(id);
     const anterior = existentes.get(id);
@@ -243,10 +248,12 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
     cambios.push({ row: anterior.__rowNumber, before, after, indices });
   });
   if (newIds.length && sheet.getLastRow() > 1) {
-    const occupied = new Set(sheet.getRange(2, headers.indexOf(idHeader) + 1, sheet.getLastRow() - 1, 1).getValues().map(row => texto_(row[0])));
+    const lastRow = sheet.getLastRow();
+    const columns = keyHeaders.map(header => sheet.getRange(2, headers.indexOf(header) + 1, lastRow - 1, 1).getValues());
+    const occupied = new Set(columns[0].map((_, index) => keyOf(Object.fromEntries(keyHeaders.map((header, col) => [header, columns[col][index][0]])))));
     if (newIds.some(id => occupied.has(id))) throw new Error('El identificador nuevo ya existe fuera del conjunto a sincronizar.');
   }
-  const retiradas = (anteriores || []).filter(row => !ids.has(texto_(row[idHeader])));
+  const retiradas = (anteriores || []).filter(row => !ids.has(keyOf(row)));
   const eliminar = planificarEliminacionFilasQTAS_(sheet, headers, retiradas);
   retiradas.forEach(row => {
     if (sheet.getRange(row.__rowNumber, 1, 1, headers.length).getFormulas()[0].some(Boolean)) {
