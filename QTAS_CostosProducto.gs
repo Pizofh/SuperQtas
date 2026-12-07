@@ -1024,112 +1024,37 @@ function esMismaClaveProductoQTAS_(productoA, unidadA, productoB, unidadB) {
       normalizarClaveTexto_(normalizarUnidadCanonicaQTAS_(unidadB));
 }
 
+// Fecha_Calculo / Actualizado_En indican la ultima modificacion efectiva
+// del resultado, no cada intento de recalcularlo.
+function prepararFilasCostoDiferencialesQTAS_(headers, anteriores, objects, idHeader) {
+  const index = new Map(anteriores.map(row => [texto_(row[idHeader]), row]));
+  const timestamps = ['Fecha_Calculo', 'Actualizado_En'];
+  return (objects || []).map(row => {
+    const anterior = index.get(texto_(row[idHeader]));
+    if (!anterior) return row;
+    const comparable = headers.filter(header => !timestamps.includes(header));
+    if (JSON.stringify(filaDesdeHeaders_(comparable, anterior)) !==
+        JSON.stringify(filaDesdeHeaders_(comparable, Object.assign({}, anterior, row)))) return row;
+    const result = Object.assign({}, row);
+    timestamps.forEach(header => {
+      if (headers.includes(header) && anterior[header]) result[header] = anterior[header];
+    });
+    return result;
+  });
+}
+
 function upsertObjetosPorIdQTAS_(sheet, headers, objects, idHeader) {
-  const rowsExistentes = leerObjetosConMeta_(sheet);
-  const existentesPorId = {};
-  rowsExistentes.forEach(row => {
-    const id = texto_(row[idHeader]);
-    if (!id || existentesPorId[id]) return;
-    existentesPorId[id] = true;
-  });
-
-  const sincronizados = [];
-  const incomingIds = {};
-  let inserted = 0;
-  let updated = 0;
-
-  (objects || []).forEach(obj => {
-    const id = texto_(obj && obj[idHeader]);
-    if (!id) return;
-    if (incomingIds[id]) return;
-    incomingIds[id] = true;
-    sincronizados.push(filaDesdeHeaders_(headers, obj));
-
-    if (existentesPorId[id]) {
-      updated++;
-      return;
-    }
-    inserted++;
-  });
-
-  const bodyRowsExistentes = Math.max((sheet ? sheet.getLastRow() : 1) - 1, 0);
-  if (sincronizados.length) {
-    escribirFilasDesdeFilaQTAS_(sheet, 2, sincronizados);
-  }
-  if (bodyRowsExistentes > sincronizados.length) {
-    sheet
-      .getRange(2 + sincronizados.length, 1, bodyRowsExistentes - sincronizados.length, headers.length)
-      .clearContent();
-  }
-
-  const stale = rowsExistentes.filter(row => {
-    const id = texto_(row[idHeader]);
-    return id && !incomingIds[id];
-  }).length;
-
-  return {
-    inserted: inserted,
-    updated: updated,
-    stale: stale
-  };
+  const anteriores = leerObjetosConMeta_(sheet);
+  const nuevas = prepararFilasCostoDiferencialesQTAS_(headers, anteriores, objects, idHeader);
+  return ejecutarSincronizacionPorIdQTAS_(planificarSincronizacionPorIdQTAS_(
+    sheet, headers, anteriores, nuevas, idHeader));
 }
 
 function upsertObjetosLotePorIdQTAS_(sheet, headers, objects, idHeader) {
-  const rowsExistentes = leerObjetosConMeta_(sheet);
-  const existentesPorId = {};
-  rowsExistentes.forEach(row => {
-    const id = texto_(row[idHeader]);
-    if (!id || existentesPorId[id]) return;
-    existentesPorId[id] = row;
-  });
-
-  const nuevos = [];
-  const cambios = [];
-  const procesados = {};
-  let inserted = 0;
-  let updated = 0;
-
-  (objects || []).forEach(obj => {
-    const id = texto_(obj && obj[idHeader]);
-    if (!id || procesados[id]) return;
-    procesados[id] = true;
-
-    const existente = existentesPorId[id];
-    if (existente) {
-      const anterior = filaDesdeHeaders_(headers, existente);
-      const siguiente = filaDesdeHeaders_(headers, Object.assign({}, existente, obj));
-      if (JSON.stringify(anterior) !== JSON.stringify(siguiente)) cambios.push({ row: existente.__rowNumber, values: siguiente });
-      updated++;
-      return;
-    }
-
-    nuevos.push(filaDesdeHeaders_(headers, obj));
-    inserted++;
-  });
-
-  // Escribir bloques contiguos; no tocar las filas de otros identificadores.
-  cambios.sort((a, b) => a.row - b.row);
-  let start = 0;
-  let block = [];
-  cambios.forEach(change => {
-    if (block.length && start + block.length !== change.row) {
-      escribirFilasDesdeFilaQTAS_(sheet, start, block);
-      block = [];
-    }
-    if (!block.length) start = change.row;
-    block.push(change.values);
-  });
-  if (block.length) escribirFilasDesdeFilaQTAS_(sheet, start, block);
-
-  if (nuevos.length) {
-    escribirFilas_(sheet, nuevos);
-  }
-
-  return {
-    inserted: inserted,
-    updated: updated,
-    stale: 0
-  };
+  const ids = new Set((objects || []).map(row => texto_(row[idHeader])));
+  if (!ids.size) return { inserted: 0, updated: 0, stale: 0 };
+  const anteriores = leerObjetosConMeta_(sheet).filter(row => ids.has(texto_(row[idHeader])));
+  const nuevas = prepararFilasCostoDiferencialesQTAS_(headers, anteriores, objects, idHeader);
+  return ejecutarSincronizacionPorIdQTAS_(planificarSincronizacionPorIdQTAS_(
+    sheet, headers, anteriores, nuevas, idHeader));
 }
-
-
