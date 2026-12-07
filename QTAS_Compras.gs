@@ -274,10 +274,13 @@ function conciliarMovimientosComprasQTAS(payload) {
   });
 }
 
-function procesarColaPostCompraQTAS() {
+function procesarColaPostCompraQTAS(event) {
+  // Un trigger de una sola ejecucion no puede contar como el siguiente.
+  retirarTriggerPostProcesoConsumidoQTAS_(event, QTAS_POST_COMPRA_TRIGGER);
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(250)) {
-    return { ok: true, deferred: true, reason: 'Hay otra operacion registrando datos.' };
+    const reintento = event && event.triggerUid ? programarColaPostCompraQTAS_() : null;
+    return { ok: true, deferred: true, reason: 'Hay otra operacion registrando datos.', retryScheduled: Boolean(reintento && reintento.scheduled) };
   }
   try {
     // Igual que postventa: serializar escrituras al ledger y al snapshot.
@@ -285,7 +288,8 @@ function procesarColaPostCompraQTAS() {
     const properties = PropertiesService.getScriptProperties();
     const procesandoDesde = texto_(properties.getProperty(QTAS_POST_COMPRA_PROCESSING_KEY));
     if (procesandoDesde && Date.now() - new Date(procesandoDesde).getTime() < QTAS_POST_COMPRA_PROCESSING_MAX_MS) {
-      return { ok: true, deferred: true, reason: 'Hay un postproceso previo en curso.' };
+      const reintento = programarColaPostCompraQTAS_();
+      return { ok: true, deferred: true, retryScheduled: reintento.scheduled, reason: 'Hay un postproceso previo en curso.' };
     }
     if (procesandoDesde) properties.deleteProperty(QTAS_POST_COMPRA_PROCESSING_KEY);
     const pendientes = leerColaPostCompraQTAS_();
@@ -435,7 +439,7 @@ function programarColaPostCompraQTAS_() {
 
     ScriptApp.newTrigger(QTAS_POST_COMPRA_TRIGGER)
       .timeBased()
-      .after(15 * 1000)
+      .after(60 * 1000)
       .create();
     return { scheduled: true, reason: '' };
   } catch (error) {
