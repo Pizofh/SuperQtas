@@ -1042,11 +1042,11 @@ function upsertEstadoEnvioVentaQTAS_(context) {
   return actualizado;
 }
 
-function construirEnviosPendientesQTAS_(estado) {
+function construirEnviosPendientesQTAS_(estado, seguimientos) {
   const source = estado || construirEstadoVentasQTAS_();
   const mapaEnvios = {};
 
-  leerEstadosEnvioVentasQTAS_().forEach(row => {
+  (seguimientos || leerEstadosEnvioVentasQTAS_()).forEach(row => {
     const ventaId = numero_(row.Venta_ID);
     const estadoEnvio = normalizarEstadoEnvioVentaQTAS_(row.Estado_Envio);
     if (ventaId <= 0 || estadoEnvio !== QTAS.status.envio.pendiente) return;
@@ -1229,9 +1229,10 @@ function upsertEstadoCuadreVentaQTAS_(context) {
   return actualizado;
 }
 
-function construirCuadresPendientesQTAS_(estado, ss) {
+function construirCuadresPendientesQTAS_(estado, ss, options) {
   const source = estado || construirEstadoVentasQTAS_();
-  const pagos = leerObjetos_((ss || SpreadsheetApp.getActive()).getSheetByName(QTAS.sheets.pagos))
+  const settings = options || {};
+  const pagos = (settings.pagos || leerObjetos_((ss || SpreadsheetApp.getActive()).getSheetByName(QTAS.sheets.pagos)))
     .filter(row => !esRegistroAnulado_(row.Estado_Registro));
   const pagosPorVenta = pagos.reduce((acc, pago) => {
     const ventaId = numero_(pago.Venta_ID);
@@ -1240,7 +1241,7 @@ function construirCuadresPendientesQTAS_(estado, ss) {
     acc[ventaId].push(pago);
     return acc;
   }, {});
-  const seguimientos = leerEstadosEnvioVentasQTAS_(ss);
+  const seguimientos = settings.seguimientos || leerEstadosEnvioVentasQTAS_(ss);
   const cuadrePorVenta = seguimientos.reduce((acc, row) => {
     const ventaId = numero_(row.Venta_ID);
     if (ventaId > 0 && normalizarEstadoCuadreVentaQTAS_(row.Estado_Cuadre) === QTAS.status.cuadre.pendiente) {
@@ -1363,12 +1364,12 @@ function ventasRecientesDesdeEstadoQTAS_(estado) {
     }));
 }
 
-function listarVentasRecientesDirectasQTAS_(spreadsheet) {
+function listarVentasRecientesDirectasQTAS_(spreadsheet, ventas) {
   const ss = spreadsheet || SpreadsheetApp.getActive();
   const sheet = ss.getSheetByName(QTAS.sheets.ventas);
   if (!sheet) return [];
 
-  return leerObjetos_(sheet)
+  return (ventas || leerObjetos_(sheet))
     .filter(row => texto_(row.Venta_ID) && !esRegistroAnulado_(row.Estado_Registro))
     .sort((a, b) => {
       const fechaA = valorFechaVentaCanonicaQTAS_(a, new Date());
@@ -1390,12 +1391,13 @@ function listarVentasRecientesDirectasQTAS_(spreadsheet) {
     }));
 }
 
-function construirEstadoVentasQTAS_() {
-  const ss = SpreadsheetApp.getActive();
+function construirEstadoVentasQTAS_(options) {
+  const settings = options || {};
+  const ss = settings.ss || SpreadsheetApp.getActive();
   const ventasSheet = ss.getSheetByName(QTAS.sheets.ventas);
   const pagosSheet = ss.getSheetByName(QTAS.sheets.pagos);
-  const ventas = leerObjetos_(ventasSheet);
-  const pagos = leerObjetos_(pagosSheet).filter(row => !esRegistroAnulado_(row.Estado_Registro));
+  const ventas = settings.ventas || leerObjetos_(ventasSheet);
+  const pagos = (settings.pagos || leerObjetos_(pagosSheet)).filter(row => !esRegistroAnulado_(row.Estado_Registro));
   const pagosPorVenta = {};
 
   pagos.forEach(pago => {
