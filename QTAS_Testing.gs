@@ -310,6 +310,7 @@ function testHojasSoportadasQTAS_() {
     QTAS.sheets.detalle,
     QTAS.sheets.pagos,
     QTAS.sheets.ventasEnvio,
+    QTAS.sheets.comprasCuadre,
     QTAS.sheets.distribucionReglas,
     QTAS.sheets.distribucionIngresos,
     QTAS.sheets.config
