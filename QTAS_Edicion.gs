@@ -1,5 +1,5 @@
-// Edicion controlada de operaciones recientes. Mantiene los IDs y conserva
-// respaldo verificado antes de alterar datos comerciales.
+// Edicion controlada de operaciones recientes. Mantiene los IDs y protege
+// los registros ajenos. Los respaldos son diarios, fuera del CRUD.
 function versionOperacionEdicionQTAS_(cabecera, detalle, pagos) {
   const plano = row => {
     const copy = Object.assign({}, row);
@@ -147,8 +147,6 @@ function editarCompraCompletaQTAS_(payload) {
       });
     const costosAfectados = clavesCostoCompraAfectadasQTAS_(anteriores.concat(nuevas,
       leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.costosReferencia), 'Compra_ID', compraId)));
-    const backup = crearBackupEdicionConLockQTAS_();
-    if (!backup || !backup.ok || !backup.backupFileId) throw new Error('No se pudo verificar el respaldo de la edicion.');
     if (payload.pendienteCuadre === true || fondos.ajuste) hojaCuadreComprasQTAS_(ss, true);
     // Registrar el ajuste antes de modificar importes. Si falla la edicion,
     // queda un pendiente revisable, nunca una diferencia sin seguimiento.
@@ -165,7 +163,6 @@ function editarCompraCompletaQTAS_(payload) {
     return {
       ok: true, compraId: compraId, totalCompra: totalCompra, pendienteCuadre: pendienteCuadre, ajustePendiente: fondos.ajuste,
       diferenciaPendiente: fondos.conservar ? redondear_(totalCompra - sumar_(prevOrigen.map(row => numero_(row.Monto_Asignado)))) : 0,
-      backupId: backup.backupFileId,
       postProceso: postProceso, compraReciente: resumenCompraRecienteQTAS_(actualizada,
         leerOrigenesFondosPorCompraQTAS_(origenes.rows)[compraId])
     };
@@ -271,9 +268,6 @@ function editarVentaCompletaQTAS_(payload) {
     const ahora = new Date();
     const fechaBase = resolverFechaOperacion_(payload.fechaVenta, ahora);
     const fechaVenta = combinarFechaYHora_(fechaBase, original.Fecha_Venta || ahora);
-    // resolverCliente puede insertar un cliente; el respaldo debe precederlo.
-    const backup = crearBackupEdicionConLockQTAS_();
-    if (!backup || !backup.ok || !backup.backupFileId) throw new Error('No se pudo verificar el respaldo de la edicion.');
     const cliente = resolverClienteQTAS_(
       Object.assign({}, payload.cliente || {}, {
         confirmadoCatalogo: Boolean(payload.cliente && payload.cliente.clienteId)
@@ -378,7 +372,7 @@ function editarVentaCompletaQTAS_(payload) {
     return {
       pendienteCuadre: pendienteCuadre, ok: true, ventaId: ventaId, clienteId: cliente.clienteId, nombre: cliente.nombre,
       totalVenta: total, totalPagado: pagados.totalPagado,
-      saldo: actualizada.Saldo, backupId: backup.backupFileId,
+      saldo: actualizada.Saldo,
       postProceso: postProceso
     };
   });
@@ -386,8 +380,8 @@ function editarVentaCompletaQTAS_(payload) {
 
 
 // Edicion selectiva: los campos administrativos no requieren copiar el libro
-// ni regenerar datos derivados. Las ediciones estructurales conservan la ruta
-// original, incluyendo su backup verificado y protecciones destructivas.
+// ni regenerar datos derivados. Las ediciones estructurales conservan las
+// protecciones de escritura y borrado por ID, sin copiar el libro.
 function igualesEdicionQTAS_(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
