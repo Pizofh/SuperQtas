@@ -823,6 +823,7 @@
             <div id="productos"></div>
           </section>
 
+          <div class="status-box"><label class="inline-toggle"><input id="pendienteCuadreVenta" type="checkbox"> Cuadrar</label><div class="helper">Marca la operacion para revisarla despues. Resuelve los pendientes desde el historial.</div></div>
           <button id="guardarVentaBtn" class="btn full" type="button" onclick="guardarVenta()">Guardar venta</button>
           <button id="cancelarEdicionVentaBtn" class="btn ghost full hidden" type="button" onclick="cancelarEdicionVenta()">Cancelar edición</button>
           <div id="estado" class="status-box">Completa los datos para registrar una venta.</div>
@@ -916,6 +917,8 @@
               <div class="muted">Cargando...</div>
             </div>
             <div id="estadoCuadresPendientes" class="status-box">Las ventas resueltas dejan de aparecer aqui.</div>
+            <h3>Compras pendientes de cuadrar</h3>
+            <div id="cuadresComprasHistorial" class="list"><div class="muted">Cargando...</div></div>
           </section>
         </main>
         <aside>
@@ -1064,6 +1067,7 @@
             <div id="lineasCompra"></div>
           </section>
 
+          <div class="status-box"><label class="inline-toggle"><input id="pendienteCuadreCompra" type="checkbox"> Cuadrar</label><div class="helper">Marca la operacion para revisarla despues. Resuelve los pendientes desde el historial.</div></div>
           <button id="guardarCompraBtn" class="btn full" type="button" onclick="guardarCompra()">Guardar compra</button>
           <button id="cancelarEdicionCompraBtn" class="btn ghost full hidden" type="button" onclick="cancelarEdicionCompra()">Cancelar edición</button>
           <div id="estadoCompra" class="status-box">Completa los datos para registrar una compra.</div>
@@ -1106,6 +1110,7 @@
             </div>
           </section>
 
+          <section class="card"><div class="section-head"><h2>Compras pendientes de cuadrar</h2><button class="btn ghost" type="button" onclick="cargarCuadresCompras_()">Recargar</button></div><div id="cuadresComprasLista" class="list"><div class="muted">Cargando...</div></div></section>
           <section class="card" id="cuadreFondosCompraPanel">
             <div class="section-head">
               <div>
@@ -1828,6 +1833,8 @@
     let ventasRecientes = [];
     let edicionVenta = null;
     let cuadresPendientes = [];
+    let cuadresComprasPendientes = [];
+    let cargaCuadresComprasId = 0;
     let ventaCuadreSeleccionada = null;
     let cargaVentasRecientesId = 0;
 
@@ -1939,12 +1946,17 @@
 
     function cargarPaneles() {
       const requestId = ++cargaVentasRecientesId;
+      const compraRequestId = ++cargaCuadresComprasId;
       google.script.run
         .withSuccessHandler(data => {
           if (requestId !== cargaVentasRecientesId) return;
           aplicarDashboardVentas_(data);
           cuadresPendientes = normalizarCuadresPendientesLocales_(data.cuadresPendientes || []);
           renderCuadresPendientes();
+          if (compraRequestId === cargaCuadresComprasId) {
+            cuadresComprasPendientes = data.cuadresComprasPendientes || [];
+            renderCuadresCompras_();
+          }
         })
         .withFailureHandler(err => {
           if (requestId !== cargaVentasRecientesId) return;
@@ -1953,6 +1965,7 @@
           cargarPanelesOperativos_(requestId);
           cargarVentasRecientes_(requestId);
           cargarCuadresPendientes_(requestId);
+          if (compraRequestId === cargaCuadresComprasId) cargarCuadresCompras_();
         })
         .getPanelesHistorialQTAS();
     }
@@ -2962,6 +2975,7 @@
         fechaVenta: document.getElementById('fechaVenta').value,
         cliente: cliente,
         comentarioVenta: document.getElementById('comentarioVenta').value,
+        pendienteCuadre: document.getElementById('pendienteCuadreVenta').checked,
         pendienteEnvio: Boolean(tipoEntregaVentaSeleccionado_()),
         tipoEntrega: tipoEntregaVentaSeleccionado_(),
         lineas: lineas,
@@ -2996,7 +3010,7 @@
             document.getElementById('estadoHistorial').innerText = 'Venta V' + resp.ventaId + ' actualizada.';
             registrarRendimientoOperacion_('editarVentaQTAS', resp.performance);
             if (!resp.selective) cargarPaneles();
-            else if (resp.cambiosCeldas && resp.mediosCambiados) cargarCuadresPendientes_(cargaVentasRecientesId);
+            else if (resp.mediosCambiados || resp.pendienteCuadre) cargarCuadresPendientes_(++cargaVentasRecientesId);
             if (resp.postProceso && resp.postProceso.queued) solicitarProcesamientoPostVenta_();
             return;
           }
@@ -3008,6 +3022,7 @@
           registrarRendimientoOperacion_('registrarVentaQTAS', resp.performance);
           limpiarFormulario();
           aplicarDashboardVentas_(dashboard);
+          if (resp.pendienteCuadre) cargarCuadresPendientes_(++cargaVentasRecientesId);
           if (guardarButton) guardarButton.disabled = false;
           if (resp.postProceso && resp.postProceso.queued) {
             solicitarProcesamientoPostVenta_();
@@ -3034,6 +3049,7 @@
       document.getElementById('clienteId').value = '';
       document.getElementById('nombre').value = '';
       document.getElementById('comentarioVenta').value = '';
+      document.getElementById('pendienteCuadreVenta').checked = false;
       document.getElementById('pendienteEnvioVenta').checked = false;
       document.getElementById('pendienteRecogeVenta').checked = false;
       document.getElementById('fechaVenta').value = catalogo.hoy || fechaHoyLocal_();
@@ -3249,6 +3265,7 @@
           document.getElementById('clienteId').value = data.cliente.clienteId || '';
           document.getElementById('nombre').value = data.cliente.nombre || '';
           document.getElementById('comentarioVenta').value = data.comentarioVenta || '';
+          document.getElementById('pendienteCuadreVenta').checked = Boolean(data.pendienteCuadre);
           document.getElementById('productos').innerHTML = '';
           (data.lineas || []).forEach(linea => {
             agregarProducto();
@@ -3502,6 +3519,7 @@
     }
 
     function cargarCatalogoCompras(inicial) {
+      const requestId = ++cargaCuadresComprasId;
       google.script.run
         .withSuccessHandler(data => {
           catalogoCompras = data || {
@@ -3525,6 +3543,10 @@
           actualizarOpcionesOrigenFondosCompra();
           actualizarEstadoOrigenFondosCompra();
           renderComprasRecientes();
+          if (requestId === cargaCuadresComprasId) {
+            cuadresComprasPendientes = catalogoCompras.cuadresComprasPendientes || [];
+            renderCuadresCompras_();
+          }
           renderCostosVigentes();
 
           if (inicial) {
@@ -4016,6 +4038,7 @@
         medioPago: document.getElementById('medioPagoCompra').value,
         origenFondos: document.getElementById('origenFondosCompra').value,
         comentarioCompra: document.getElementById('comentarioCompra').value.trim(),
+        pendienteCuadre: document.getElementById('pendienteCuadreCompra').checked,
         lineas: []
       };
 
@@ -4081,9 +4104,11 @@
                 String(row.compraId) === String(resp.compraId) ? resp.compraReciente : row);
               renderComprasRecientes();
             } else cargarCatalogoCompras(false);
+            if (resp.selective && resp.pendienteCuadre) cargarCuadresCompras_();
             if (resp.postProceso && resp.postProceso.queued) solicitarProcesamientoPostCompra_();
             return;
           }
+          if (resp.pendienteCuadre) cargarCuadresCompras_();
           document.getElementById('estadoCompra').innerText =
             'Compra C' + resp.compraId + ' registrada. Total ' + moneda_(resp.totalCompra) + '.';
           limpiarFormularioCompra();
@@ -4121,6 +4146,7 @@
       document.getElementById('fechaCompra').value = catalogoCompras.hoy || fechaHoyLocal_();
       document.getElementById('proveedorCompra').value = '';
       document.getElementById('comentarioCompra').value = '';
+      document.getElementById('pendienteCuadreCompra').checked = false;
       document.getElementById('lineasCompra').innerHTML = '';
       actualizarOpcionesMedioPagoCompra();
       actualizarOpcionesOrigenFondosCompra();
@@ -4154,6 +4180,39 @@
           </div>
         </div>
       `).join('');
+    }
+
+    function cargarCuadresCompras_() {
+      const requestId = ++cargaCuadresComprasId;
+      google.script.run.withSuccessHandler(rows => {
+        if (requestId !== cargaCuadresComprasId) return;
+        cuadresComprasPendientes = rows || [];
+        renderCuadresCompras_();
+      }).withFailureHandler(err => {
+        if (requestId !== cargaCuadresComprasId) return;
+        ['cuadresComprasLista', 'cuadresComprasHistorial'].forEach(id => {
+          document.getElementById(id).textContent = construirMensajeEstadoError_('No se pudieron cargar los cuadres de compras', err);
+        });
+      }).getCuadresComprasPendientesQTAS();
+    }
+
+    function renderCuadresCompras_() {
+      const html = cuadresComprasPendientes.map(row => {
+        const id = Number(row.compraId);
+        if (!Number.isInteger(id) || id <= 0) return '';
+        return '<div class="list-item"><strong>C' + id + ' - ' + escapeHtml(row.proveedor || '') +
+          '</strong><div>' + escapeHtml(row.fechaCompra || '') + ' | ' + escapeHtml(moneda_(row.totalCompra || 0)) +
+          '</div><div class="helper">' + escapeHtml(row.itemsResumen || '') +
+          '</div><button class="btn ghost" type="button" onclick="abrirCuadreCompraDesdeLista_(' + id + ')">Cuadrar fondos</button></div>';
+      }).join('');
+      ['cuadresComprasLista', 'cuadresComprasHistorial'].forEach(id => {
+        document.getElementById(id).innerHTML = html || '<div class="muted">No hay compras pendientes de cuadrar.</div>';
+      });
+    }
+
+    function abrirCuadreCompraDesdeLista_(compraId) {
+      mostrarVistaApp('compras');
+      seleccionarCompraParaCuadreFondos(compraId);
     }
 
     function seleccionarCompraParaCuadreFondos(compraId) {
@@ -4238,6 +4297,7 @@
             );
             renderComprasRecientes();
           }
+          cargarCuadresCompras_();
           document.getElementById('estadoCuadreCompra').innerText = 'Fondos cuadrado. La compra conserva su total y sus costos.';
           cancelarCuadreFondosCompra();
         })
@@ -4298,6 +4358,7 @@
           document.getElementById('fechaCompra').value = data.fechaCompra;
           document.getElementById('proveedorCompra').value = data.proveedor || '';
           document.getElementById('comentarioCompra').value = data.comentarioCompra || '';
+          document.getElementById('pendienteCuadreCompra').checked = Boolean(data.pendienteCuadre);
           document.getElementById('medioPagoCompra').value = data.medioPago;
           document.getElementById('origenFondosCompra').value = data.origenFondos || '';
           document.getElementById('lineasCompra').innerHTML = '';
