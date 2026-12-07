@@ -704,7 +704,7 @@
     }
   </style>
 </head>
-<body data-initial-view="<?= vistaInicial ?>">
+<body data-initial-view="<?= vistaInicial ?>" data-ambito-cola="<?= ambitoCola ?>">
   <div class="app">
     <section class="hero">
       <div class="brand">
@@ -2958,7 +2958,7 @@
     }
     // Fin del nucleo de cola de altas.
 
-    const CLAVE_COLA_ALTAS_QTAS_ = 'QTAS_COLA_ALTAS_V1:' + window.location.pathname;
+    const CLAVE_COLA_ALTAS_QTAS_ = 'QTAS_COLA_ALTAS_V1:' + document.body.dataset.ambitoCola;
     const colaAltasQTAS_ = crearColaAltasQTAS_(
       (item, ok, error) => {
         const rpc = google.script.run.withSuccessHandler(ok).withFailureHandler(error);
@@ -3065,6 +3065,8 @@
         document.getElementById('nombre').value = p.cliente.nombre;
         document.getElementById('comentarioVenta').value = p.comentarioVenta || '';
         document.getElementById('pendienteCuadreVenta').checked = Boolean(p.pendienteCuadre);
+        document.getElementById('pendienteEnvioVenta').checked = p.tipoEntrega === 'Envio';
+        document.getElementById('pendienteRecogeVenta').checked = p.tipoEntrega === 'Recoge';
         seleccionarTipoEntregaVenta_(p.tipoEntrega || '');
         document.getElementById('productos').innerHTML = '';
         p.lineas.forEach(linea => {
@@ -3231,6 +3233,7 @@
         payload.procesarPostVentaSincrono = false;
         if (!colaAltasQTAS_.agregar('venta', payload)) { alert('Hay 20 registros pendientes de confirmar o revisar.'); return; }
         limpiarFormulario();
+        document.getElementById('estado').innerText = 'Venta enviada a la cola; esperando confirmacion.';
         return;
       }
       if (guardarButton) guardarButton.disabled = true;
@@ -4308,6 +4311,7 @@
         payload.procesarPostCompraSincrono = false;
         if (!colaAltasQTAS_.agregar('compra', payload)) { alert('Hay 20 registros pendientes de confirmar o revisar.'); return; }
         limpiarFormularioCompra();
+        document.getElementById('estadoCompra').innerText = 'Compra enviada a la cola; esperando confirmacion.';
         return;
       }
       if (guardarButton) guardarButton.disabled = true;
