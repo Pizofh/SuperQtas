@@ -228,9 +228,10 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
       newIds.push(id);
       return;
     }
-    const before = filaDesdeHeaders_(headers, anterior);
+    const before = headers.map(header => anterior[header] == null ? '' : anterior[header]);
+    const comparable = filaDesdeHeaders_(headers, anterior);
     const after = filaDesdeHeaders_(headers, Object.assign({}, anterior, row));
-    const indices = headers.map((header, i) => i).filter(i => JSON.stringify(before[i]) !== JSON.stringify(after[i]));
+    const indices = headers.map((header, i) => i).filter(i => JSON.stringify(comparable[i]) !== JSON.stringify(after[i]));
     if (!indices.length) return;
     const range = sheet.getRange(anterior.__rowNumber, 1, 1, headers.length);
     if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(before)) throw new Error('La fila cambio durante la sincronizacion.');
