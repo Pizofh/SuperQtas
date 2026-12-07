@@ -16,19 +16,8 @@ function versionOperacionEdicionQTAS_(cabecera, detalle, pagos) {
   );
 }
 
-function reemplazarFilasOperacionEdicionQTAS_(sheet, existentes, nuevas) {
-  const headers = getHeaders_(sheet);
-  const compartir = Math.min(existentes.length, nuevas.length);
-  for (let i = 0; i < compartir; i += 1) {
-    actualizarFilaObjeto_(sheet, existentes[i].__rowNumber, headers, nuevas[i]);
-  }
-  if (nuevas.length > existentes.length) {
-    escribirFilas_(sheet, nuevas.slice(existentes.length).map(row => filaDesdeHeaders_(headers, row)));
-  }
-  if (existentes.length > nuevas.length) {
-    const plan = planificarEliminacionFilasQTAS_(sheet, headers, existentes.slice(nuevas.length));
-    ejecutarEliminacionFilasQTAS_(plan);
-  }
+function planEdicionPorIdQTAS_(sheet, existentes, nuevas, idHeader) {
+  return planificarSincronizacionPorIdQTAS_(sheet, getHeaders_(sheet), existentes, nuevas, idHeader);
 }
 
 function obtenerCompraParaEdicionQTAS(payload) {
@@ -148,12 +137,23 @@ function editarCompraCompletaQTAS_(payload) {
     });
     if (payload.pendienteCuadre === true) hojaCuadreComprasQTAS_(ss, true);
     leerCuadreCompraQTAS_(ss, compraId);
-    // Se retiran solo los movimientos de ESTA compra, nunca ajustes fisicos.
-    eliminarMovimientosInventarioPorFuentesQTAS_({ ss: ss, compraId: compraId });
-    actualizarFilaObjeto_(comprasSheet, original.__rowNumber, getHeaders_(comprasSheet), actualizada);
-    reemplazarFilasOperacionEdicionQTAS_(detalleSheet, anteriores, nuevas);
-    reemplazarFilasOperacionEdicionQTAS_(origenSheet, prevOrigen, origenes.rows);
-    reconstruirCostosReferenciaDesdeFuentesQTAS_({ ss: ss });
+    const planes = [
+      planEdicionPorIdQTAS_(comprasSheet, [original], [actualizada], 'Compra_ID'),
+      planEdicionPorIdQTAS_(detalleSheet, anteriores, nuevas, 'Compra_Detalle_ID'),
+      planEdicionPorIdQTAS_(origenSheet, prevOrigen, origenes.rows, 'Compra_Origen_ID')
+    ];
+    const stockHaCambiado = fechaInput_(original.Fecha_Compra) !== fechaInput_(fechaCompra) ||
+      anteriores.length !== nuevas.length || anteriores.some((row, index) => {
+        const next = nuevas[index];
+        return !igualesEdicionQTAS_([texto_(row.Compra_Detalle_ID), texto_(row.Tipo_Item), texto_(row.Item), texto_(row.Unidad), numero_(row.Cantidad), texto_(row.Comentario_Linea)],
+          [texto_(next.Compra_Detalle_ID), texto_(next.Tipo_Item), texto_(next.Item), texto_(next.Unidad), numero_(next.Cantidad), texto_(next.Comentario_Linea)]);
+      });
+    const costosAfectados = clavesCostoCompraAfectadasQTAS_(anteriores.concat(nuevas,
+      leerObjetosPorIdNumericoQTAS_(ss.getSheetByName(QTAS.sheets.costosReferencia), 'Compra_ID', compraId)));
+    // Retirar solo los movimientos de ESTA compra si cambio su fuente.
+    if (stockHaCambiado) eliminarMovimientosInventarioPorFuentesQTAS_({ ss: ss, compraId: compraId });
+    planes.forEach(ejecutarSincronizacionPorIdQTAS_);
+    reconstruirCostosReferenciaDesdeFuentesQTAS_({ ss: ss, claves: costosAfectados });
     const postProceso = encolarPostProcesoCompraQTAS_({
       spreadsheetId: ss.getId(), compraId: compraId, programar: true, forzarCostos: true
     });
@@ -342,13 +342,16 @@ function editarVentaCompletaQTAS_(payload) {
     });
     if (payload.pendienteCuadre === true) obtenerHojaVentasEnvioQTAS_(ss, { create: true, validate: true });
     leerCuadreVentaFormularioQTAS_(ss, ventaId);
+    const planes = [
+      planEdicionPorIdQTAS_(ventasSheet, [original], [actualizada], 'Venta_ID'),
+      planEdicionPorIdQTAS_(detalleSheet, anteriores, nuevos, 'Detalle_ID'),
+      planEdicionPorIdQTAS_(pagosSheet, pagosAnteriores, pagosNuevos, 'Pago_ID')
+    ];
     if (stockHaCambiado) eliminarMovimientosInventarioPorFuentesQTAS_({
       ss: ss, ventaId: ventaId,
       detalleIds: anteriores.map(row => texto_(row.Detalle_ID))
     });
-    actualizarFilaObjeto_(ventasSheet, original.__rowNumber, getHeaders_(ventasSheet), actualizada);
-    reemplazarFilasOperacionEdicionQTAS_(detalleSheet, anteriores, nuevos);
-    reemplazarFilasOperacionEdicionQTAS_(pagosSheet, pagosAnteriores, pagosNuevos);
+    planes.forEach(ejecutarSincronizacionPorIdQTAS_);
     const costoRef = resolverHojaCanonicaOperativaQTAS_(ss, QTAS.sheets.ventaDetalleCostosCalculado);
     if (costoRef.ok) {
       const idsNuevos = new Set(nuevos.map(row => texto_(row.Detalle_ID)));
@@ -414,7 +417,6 @@ function compraEdicionSoloMedioQTAS_(original, detalle, origenes, payload) {
   const origen = texto_(origenes[0] && origenes[0].Origen_Fondos);
   return fechaInput_(original.Fecha_Compra) === texto_(payload.fechaCompra) &&
     texto_(original.Proveedor) === texto_(payload.proveedor) &&
-    texto_(original.Comentario_Compra) === texto_(payload.comentarioCompra) &&
     normalizarOrigenFondosQTAS_(origen) === normalizarOrigenFondosQTAS_(payload.origenFondos) &&
     igualesEdicionQTAS_(detalle.map(proyectar), payload.lineas.map(proyectarInput));
 }
@@ -422,6 +424,7 @@ function compraEdicionSoloMedioQTAS_(original, detalle, origenes, payload) {
 function agregarCambioCeldaEdicionQTAS_(plan, sheet, row, field, value) {
   const before = row[field];
   if (igualesEdicionQTAS_(before, value)) return;
+  if (typeof value === 'string' && value.startsWith('=')) throw new Error('No se admiten formulas como datos.');
   const col = getHeaders_(sheet).indexOf(field) + 1;
   if (!col || !Number.isInteger(row.__rowNumber) || row.__rowNumber < 2) {
     throw new Error('No se pudo localizar el campo de la edicion: ' + field);
@@ -574,6 +577,7 @@ function intentarEdicionCompraAdministrativaQTAS_(payload, performance) {
     const medio = medioPagoValidoEdicionQTAS_(payload.medioPago, original.Medio_Pago,
       normalizarMedioPagoQTAS_(payload.medioPago) === texto_(original.Medio_Pago) ? [] : leerMediosPagoConfiguradosQTAS_());
     agregarCambioCeldaEdicionQTAS_(plan, comprasSheet, original, 'Medio_Pago', medio);
+    agregarCambioCeldaEdicionQTAS_(plan, comprasSheet, original, 'Comentario_Compra', texto_(payload.comentarioCompra));
     if (payload.pendienteCuadre === true) hojaCuadreComprasQTAS_(ss, true);
     const cuadreAnterior = leerCuadreCompraQTAS_(ss, id);
     medirBloqueRendimientoQTAS_(performance, 'escriturasSelectivas', () => aplicarCambiosCeldasEdicionQTAS_(plan));
@@ -582,6 +586,6 @@ function intentarEdicionCompraAdministrativaQTAS_(payload, performance) {
     return { pendienteCuadre: pendienteCuadre, ok: true, compraId: id, totalCompra: numero_(original.Total_Compra),
       selective: true, sinCambios: plan.length === 0 && pendienteCuadre === Boolean(cuadreAnterior && cuadreAnterior.Estado_Cuadre === QTAS.status.cuadre.pendiente), cambiosCeldas: plan.length,
       postProceso: { queued: false }, compraReciente: resumenCompraRecienteQTAS_(
-        Object.assign({}, original, { Medio_Pago: medio }), leerOrigenesFondosPorCompraQTAS_(origenes)[id]) };
+        Object.assign({}, original, { Medio_Pago: medio, Comentario_Compra: texto_(payload.comentarioCompra) }), leerOrigenesFondosPorCompraQTAS_(origenes)[id]) };
   }, performance);
 }
