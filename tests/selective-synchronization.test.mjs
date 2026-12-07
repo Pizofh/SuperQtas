@@ -207,3 +207,35 @@ test('planes reversibles rechazan borrados fisicos antes de escribir', () => {
   assert.throws(()=>ctx.ejecutarPlanesReversiblesQTAS_([plan(sheet,rows(sheet),[])]),/Plan no reversible/);
   assert.equal(sheet.deletions.length,0);
 });
+
+
+test('reversible: una sola lectura de la fila existente, sin releer tras guardar', () => {
+  const sheet = mockSheet([['ID','Medio','Total'],[1,'Efectivo',100],[2,'Efectivo',200]]);
+  const before = rows(sheet);
+  sheet.reads.length = 0;
+  const pending = ctx.planificarSincronizacionReversibleQTAS_(sheet,sheet.data[0],[before[0]],[{ID:1,Medio:'Transferencia'}],'ID');
+  ctx.ejecutarPlanesReversiblesQTAS_([pending]);
+  assert.deepEqual(sheet.reads,[{row:2,col:1,nr:1,nc:3}]);
+  assert.deepEqual(sheet.writes,[{row:2,col:2,nr:1,nc:1}]);
+  assert.deepEqual(sheet.data,[['ID','Medio','Total'],[1,'Transferencia',100],[2,'Efectivo',200]]);
+});
+
+test('reversible: append en lote consulta IDs una sola vez, sin releer datos', () => {
+  const sheet = mockSheet([['ID','Monto'],[1,10],[2,20]]);
+  const pending = ctx.planificarSincronizacionReversibleQTAS_(sheet,sheet.data[0],[],[{ID:3,Monto:30},{ID:4,Monto:40}],'ID');
+  ctx.ejecutarPlanesReversiblesQTAS_([pending]);
+  assert.deepEqual(sheet.reads,[{row:2,col:1,nr:2,nc:1}]);
+  assert.deepEqual(sheet.writes,[{row:4,col:1,nr:2,nc:2}]);
+});
+
+test('reversible: conserva preflight de formulas, versiones y colisiones', () => {
+  const sheet = mockSheet([['ID','Monto'],[1,10],[2,20]],[['',''],['','=5+5'],['','']]);
+  const before = rows(sheet);
+  const formula = ctx.planificarSincronizacionReversibleQTAS_(sheet,sheet.data[0],[before[0]],[{ID:1,Monto:15}],'ID');
+  assert.throws(()=>ctx.ejecutarPlanesReversiblesQTAS_([formula]),/cambio antes/);
+  const stale = ctx.planificarSincronizacionReversibleQTAS_(sheet,sheet.data[0],[before[1]],[{ID:2,Monto:25}],'ID');
+  sheet.data[2][1]=99;
+  assert.throws(()=>ctx.ejecutarPlanesReversiblesQTAS_([stale]),/cambio antes/);
+  assert.throws(()=>ctx.planificarSincronizacionReversibleQTAS_(sheet,sheet.data[0],[],[{ID:2,Monto:50}],'ID'),/identificador nuevo ya existe/);
+  assert.equal(sheet.writes.length,0);
+});
