@@ -31,9 +31,17 @@ function getCatalogoComprasQTAS() {
 }
 
 function registrarCompraQTAS(payload) {
-  return withScriptLock_('registrar compra', () => {
-    asegurarModeloOperativoQTAS_();
+  const performance = crearPerfilRendimientoQTAS_('registrarCompraQTAS');
+  try {
+    return withScriptLock_('registrar compra', () => {
     validarCompraQTAS_(payload);
+    // Registrar no es reparar el modelo. No sembrar datos ni reformatear hojas.
+    medirBloqueRendimientoQTAS_(performance, 'validarModelo', () => validarModeloSoloLecturaQTAS_({
+      sheetNames: [QTAS.sheets.compras, QTAS.sheets.compraDetalle, QTAS.sheets.costosReferencia,
+        QTAS.sheets.productos, QTAS.sheets.productoComponentes, QTAS.sheets.productoReglasCosto,
+        QTAS.sheets.compraOrigenesFondos, QTAS.sheets.origenesFondosReglas],
+      validarConfig: true
+    }));
     const procesarPostCompraSincrono = Boolean(payload && payload.procesarPostCompraSincrono === true);
 
     const mediosActivos = leerMediosPagoConfiguradosQTAS_()
@@ -50,8 +58,9 @@ function registrarCompraQTAS(payload) {
     const detalleSheet = ss.getSheetByName(QTAS.sheets.compraDetalle);
     const comprasHeaders = getHeaders_(comprasSheet);
     const detalleHeaders = getHeaders_(detalleSheet);
-
-    const compraId = siguienteIdNumerico_(comprasSheet, 'Compra_ID');
+    const origenRef = resolverHojaCanonicaOperativaQTAS_(ss, QTAS.sheets.compraOrigenesFondos);
+    if (!origenRef.ok) throw new Error(origenRef.reason + ' Ejecuta Crear / reparar modelo.');
+    const compraId = maximoIdNumericoHojaQTAS_(comprasSheet, 'Compra_ID') + 1;
     const ahora = new Date();
     hojaCuadreComprasQTAS_(ss, payload.pendienteCuadre === true);
     leerCuadreCompraQTAS_(ss, compraId);
@@ -88,7 +97,7 @@ function registrarCompraQTAS(payload) {
       comentarioCompra: comentarioCompra
     });
 
-    escribirFilas_(comprasSheet, [filaDesdeHeaders_(comprasHeaders, {
+    medirBloqueRendimientoQTAS_(performance, 'escribirCompra', () => escribirFilas_(comprasSheet, [filaDesdeHeaders_(comprasHeaders, {
       Compra_ID: compraId,
       Fecha_Compra: fechaCompra,
       Proveedor: proveedor,
@@ -97,28 +106,29 @@ function registrarCompraQTAS(payload) {
       Medio_Pago: medioPago,
       Comentario_Compra: comentarioCompra,
       Estado_Registro: QTAS.status.registro.activo
-    })]);
+    })]));
 
-    escribirFilas_(
+    medirBloqueRendimientoQTAS_(performance, 'escribirDetalle', () => escribirFilas_(
       detalleSheet,
       lineasPreparadas.map(row => filaDesdeHeaders_(detalleHeaders, row))
-    );
+    ));
 
-    registrarOrigenesFondosCompraQTAS_(origenesFondosCompra);
+    medirBloqueRendimientoQTAS_(performance, 'escribirOrigenes', () => escribirFilas_(origenRef.sheet,
+      origenesFondosCompra.rows.map(row => filaDesdeHeaders_(origenRef.headers, row))));
     const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, true, ahora);
 
-    const costosActualizados = actualizarCostosDesdeCompraQTAS_({
+    const costosActualizados = medirBloqueRendimientoQTAS_(performance, 'actualizarCostosReferencia', () => actualizarCostosDesdeCompraQTAS_({
       compraId: compraId,
       proveedor: proveedor,
       fechaCompra: fechaCompraBase,
       lineas: lineasPreparadas
-    });
+    }));
     let inventario;
     let costoProductoCalculado;
     let postProceso;
 
     if (procesarPostCompraSincrono) {
-      const resultado = procesarPostCompraDetalleQTAS_(ss, [compraId], ahora);
+      const resultado = medirBloqueRendimientoQTAS_(performance, 'postCompraSincrono', () => procesarPostCompraDetalleQTAS_(ss, [compraId], ahora, { detalleRows: lineasPreparadas }));
       inventario = resultado.inventario;
       costoProductoCalculado = resultado.costoProductoCalculado;
       postProceso = inventario.ok && costoProductoCalculado.ok ? {
@@ -168,9 +178,14 @@ function registrarCompraQTAS(payload) {
         Comentario_Compra: comentarioCompra
       }, construirResumenFondosCompraDesdeFilasQTAS_(origenesFondosCompra.rows)),
       costoProductoCalculado: costoProductoCalculado,
-      postProceso: postProceso
+      postProceso: postProceso,
+      performance: finalizarPerfilRendimientoQTAS_(performance, { compraId: compraId })
     };
-  });
+    }, performance);
+  } catch (error) {
+    finalizarPerfilRendimientoQTAS_(performance, { error: error.message });
+    throw error;
+  }
 }
 
 const QTAS_POST_COMPRA_QUEUE_KEY = 'QTAS_POST_COMPRA_QUEUE_V1';
@@ -330,7 +345,10 @@ function procesarPostCompraDetalleQTAS_(ss, compraIds, ahora, options) {
     return index;
   }, {});
   const detalleSheet = ss.getSheetByName(QTAS.sheets.compraDetalle);
-  const detalleRows = leerObjetos_(detalleSheet)
+  const keys = Object.keys(ids);
+  const detalleRows = ((options && options.detalleRows) || (keys.length === 1
+    ? leerObjetosPorIdNumericoQTAS_(detalleSheet, 'Compra_ID', Number(keys[0]))
+    : leerObjetos_(detalleSheet)))
     .filter(row => ids[numero_(row.Compra_ID)] && !esRegistroAnulado_(row.Estado_Registro));
   const tieneCostosActualizables = detalleRows.some(row =>
     (row.Impacta_Costo === true || normalizarClaveTexto_(row.Impacta_Costo) === 'true') && numero_(row.Costo_Unitario) > 0
