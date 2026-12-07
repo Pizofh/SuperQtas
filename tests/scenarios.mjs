@@ -1834,6 +1834,11 @@ export const SCENARIOS = [
       }
 
       await ctx.reset();
+      // El reset elimina las reglas de fondos; el escenario debe sembrar la suya.
+      await ctx.call('guardarReglaOrigenFondosFrontendQTAS', {
+        origenFondos: 'Caja', fechaDesde: '2026-06-01',
+        steve: 40, majo: 40, mush: 20, nota: 'Regla de Caja para cuadre QA'
+      });
       const compra = await ctx.call('registrarCompraQTAS', compraPayloadBase({
         proveedor: 'Proveedor Cuadre Formulario',
         origenFondos: 'Caja',
