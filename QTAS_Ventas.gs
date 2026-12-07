@@ -44,6 +44,7 @@ function registrarVentaQTAS(payload) {
 
       medirBloqueRendimientoQTAS_(performance, 'obtenerHojasHeaders', () => {
         ss = SpreadsheetApp.getActive();
+        if (payload.pendienteCuadre === true) obtenerHojaVentasEnvioQTAS_(ss, { create: true, validate: true });
         const sheetNames = [
           QTAS.sheets.ventas,
           QTAS.sheets.detalle,
@@ -266,6 +267,8 @@ function registrarVentaQTAS(payload) {
         });
       }
 
+      const pendienteCuadre = payload.pendienteCuadre === true
+        ? guardarPendienteCuadreVentaFormularioQTAS_(ss, ventaId, true, ahora) : false;
       let dashboard = null;
       if (payload.devolverDashboard !== false) {
         dashboard = medirBloqueRendimientoQTAS_(performance, 'dashboard', () =>
@@ -283,6 +286,7 @@ function registrarVentaQTAS(payload) {
         totalPagado: pagosPreparados.totalPagado,
         saldo,
         estadoPago,
+        pendienteCuadre,
         estadoEnvio,
         tipoEntrega: payload && payload.pendienteEnvio === true
           ? normalizarTipoEntregaVentaQTAS_(payload && payload.tipoEntrega)
@@ -1701,4 +1705,23 @@ function normalizarVentaResumenQTAS_(venta) {
     Estado_Pago: obtenerEstadoPago_(totalVenta, totalPagado, estadoRegistro),
     Estado_Registro: estadoRegistro
   });
+}
+
+function leerCuadreVentaFormularioQTAS_(ss, id) {
+  const sheet = obtenerHojaVentasEnvioQTAS_(ss, { create: false, validate: true });
+  if (!sheet) return null;
+  const rows = leerObjetosPorIdNumericoQTAS_(sheet, 'Venta_ID', id);
+  if (rows.length > 1) throw new Error('Seguimiento de venta duplicado.');
+  return rows[0] || null;
+}
+
+function guardarPendienteCuadreVentaFormularioQTAS_(ss, id, solicitado, ahora) {
+  const existente = leerCuadreVentaFormularioQTAS_(ss, id);
+  if (existente && normalizarEstadoCuadreVentaQTAS_(existente.Estado_Cuadre) === QTAS.status.cuadre.pendiente) return true;
+  // Solo Resolver certifica el cuadre. Desmarcar en el formulario no lo cierra.
+  if (solicitado !== true) return false;
+  const sheet = obtenerHojaVentasEnvioQTAS_(ss, { create: true, validate: true });
+  upsertEstadoCuadreVentaQTAS_({ ss: ss, sheet: sheet, rows: existente ? [existente] : [], ventaId: id,
+    estadoCuadre: QTAS.status.cuadre.pendiente, comentarioCuadre: 'Marcado desde el formulario', ahora: ahora || new Date() });
+  return true;
 }
