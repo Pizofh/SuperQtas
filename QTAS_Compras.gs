@@ -97,7 +97,7 @@ function registrarCompraQTAS(payload) {
       comentarioCompra: comentarioCompra
     });
 
-    medirBloqueRendimientoQTAS_(performance, 'escribirCompra', () => escribirFilas_(comprasSheet, [filaDesdeHeaders_(comprasHeaders, {
+    const compraObj = {
       Compra_ID: compraId,
       Fecha_Compra: fechaCompra,
       Proveedor: proveedor,
@@ -106,15 +106,13 @@ function registrarCompraQTAS(payload) {
       Medio_Pago: medioPago,
       Comentario_Compra: comentarioCompra,
       Estado_Registro: QTAS.status.registro.activo
-    })]));
-
-    medirBloqueRendimientoQTAS_(performance, 'escribirDetalle', () => escribirFilas_(
-      detalleSheet,
-      lineasPreparadas.map(row => filaDesdeHeaders_(detalleHeaders, row))
-    ));
-
-    medirBloqueRendimientoQTAS_(performance, 'escribirOrigenes', () => escribirFilas_(origenRef.sheet,
-      origenesFondosCompra.rows.map(row => filaDesdeHeaders_(origenRef.headers, row))));
+    };
+    const planes = medirBloqueRendimientoQTAS_(performance, 'planRegistroCompra', () => [
+      planificarSincronizacionPorIdQTAS_(comprasSheet, comprasHeaders, [], [compraObj], 'Compra_ID'),
+      planificarSincronizacionPorIdQTAS_(detalleSheet, detalleHeaders, [], lineasPreparadas, 'Compra_Detalle_ID'),
+      planificarSincronizacionPorIdQTAS_(origenRef.sheet, origenRef.headers, [], origenesFondosCompra.rows, 'Compra_Origen_ID')
+    ]);
+    medirBloqueRendimientoQTAS_(performance, 'escribirRegistroCompra', () => ejecutarPlanesReversiblesQTAS_(planes));
     const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, true, ahora);
 
     const costosActualizados = medirBloqueRendimientoQTAS_(performance, 'actualizarCostosReferencia', () => actualizarCostosDesdeCompraQTAS_({
