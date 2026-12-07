@@ -797,6 +797,20 @@ function resincronizarIdNumericoPersistenteQTAS_(sequenceKey, sheet, headerName)
   );
 }
 
+// Los triggers .after() son de una sola ejecucion. Retirar exclusivamente
+// el que invoco el worker, no los triggers de otros trabajos ni del backup.
+function retirarTriggerPostProcesoConsumidoQTAS_(event, handler) {
+  if (!event || !event.triggerUid) return;
+  try {
+    const id = String(event.triggerUid);
+    const trigger = ScriptApp.getProjectTriggers().find(row =>
+      row.getHandlerFunction() === handler && String(row.getUniqueId()) === id);
+    if (trigger) ScriptApp.deleteTrigger(trigger);
+  } catch (error) {
+    Logger.log('No se pudo retirar el trigger de postproceso: ' + error.message);
+  }
+}
+
 function withScriptLock_(label, fn, performance) {
   const waitStartedAt = Date.now();
   const lock = LockService.getScriptLock();
