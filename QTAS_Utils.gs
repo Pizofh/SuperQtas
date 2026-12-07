@@ -264,7 +264,7 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
   return { sheet, headers, cambios, inserts, eliminar };
 }
 
-function ejecutarSincronizacionPorIdQTAS_(plan) {
+function validarPlanSincronizacionQTAS_(plan) {
   // Revalidar antes de escribir, incluso si el plan se preparo junto con otros.
   plan.cambios.forEach(change => {
     const range = plan.sheet.getRange(change.row, 1, 1, plan.headers.length);
@@ -278,20 +278,87 @@ function ejecutarSincronizacionPorIdQTAS_(plan) {
       throw new Error('La fila a retirar cambio antes de escribir.');
     }
   });
+}
+
+function rangosCambiosSincronizacionQTAS_(plan) {
+  const cambios = [];
   plan.cambios.forEach(change => {
-    // Escribir solo columnas contiguas que cambian.
     let group = [];
-    const flush = () => {
-      if (group.length) plan.sheet.getRange(change.row, group[0] + 1, 1, group.length)
-        .setValues([group.map(i => change.after[i])]);
+    const agregar = () => {
+      if (group.length) cambios.push({
+        range: plan.sheet.getRange(change.row, group[0] + 1, 1, group.length),
+        before: [group.map(i => change.before[i])],
+        after: [group.map(i => change.after[i])]
+      });
       group = [];
     };
     change.indices.forEach(i => {
-      if (group.length && i !== group[group.length - 1] + 1) flush();
+      if (group.length && i !== group[group.length - 1] + 1) agregar();
       group.push(i);
     });
-    flush();
+    agregar();
   });
+  return cambios;
+}
+
+// Solo planes sin borrados fisicos, con el lock del llamador.
+// Recuperacion localizada para excepciones capturables, no transaccion ACID.
+function ejecutarPlanesReversiblesQTAS_(planes) {
+  const cambios = [];
+  const hojas = new Set();
+  planes.forEach(plan => {
+    if (plan.eliminar.count || hojas.has(plan.sheet)) throw new Error('Plan no reversible o hoja repetida.');
+    hojas.add(plan.sheet);
+    validarPlanSincronizacionQTAS_(plan);
+    cambios.push(...rangosCambiosSincronizacionQTAS_(plan));
+    if (plan.inserts.length) {
+      const range = plan.sheet.getRange(plan.sheet.getLastRow() + 1, 1, plan.inserts.length, plan.headers.length);
+      cambios.push({ range, before: plan.inserts.map(row => row.map(() => '')), after: plan.inserts });
+    }
+  });
+  const igual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  cambios.forEach(change => {
+    if (!igual(change.range.getValues(), change.before) || change.range.getFormulas().some(row => row.some(Boolean))) {
+      throw new Error('El destino cambio antes de la escritura reversible.');
+    }
+  });
+  const intentados = [];
+  try {
+    cambios.forEach(change => {
+      intentados.push(change);
+      change.range.setValues(change.after);
+    });
+    if (intentados.length) SpreadsheetApp.flush();
+  } catch (error) {
+    let recuperado = true;
+    intentados.reverse().forEach(change => {
+      try {
+        const current = change.range.getValues();
+        if (change.range.getFormulas().some(row => row.some(Boolean))) { recuperado = false; return; }
+        if (igual(current, change.before)) return;
+        if (!igual(current, change.after) ||
+            change.before.some(row => row.some(value => typeof value === 'string' && value.startsWith('=')))) {
+          recuperado = false; return;
+        }
+        change.range.setValues(change.before);
+      } catch (rollbackError) { recuperado = false; }
+    });
+    try {
+      SpreadsheetApp.flush();
+      intentados.forEach(change => {
+        if (!igual(change.range.getValues(), change.before) ||
+            change.range.getFormulas().some(row => row.some(Boolean))) recuperado = false;
+      });
+    } catch (rollbackError) { recuperado = false; }
+    if (!recuperado) throw new Error('No se pudo confirmar la recuperacion de la escritura. Revisa los registros antes de reintentar.');
+    throw error;
+  }
+  return planes.map(plan => ({ inserted: plan.inserts.length, updated: plan.cambios.length, stale: 0 }));
+}
+
+function ejecutarSincronizacionPorIdQTAS_(plan) {
+  validarPlanSincronizacionQTAS_(plan);
+  rangosCambiosSincronizacionQTAS_(plan).forEach(change => change.range.setValues(change.after));
   if (plan.inserts.length) escribirFilas_(plan.sheet, plan.inserts);
   if (plan.eliminar.count) ejecutarEliminacionFilasQTAS_(plan.eliminar);
   return { inserted: plan.inserts.length, updated: plan.cambios.length, stale: plan.eliminar.count };
