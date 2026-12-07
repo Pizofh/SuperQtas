@@ -83,6 +83,40 @@ function leerObjetosConMeta_(sheet) {
     .filter(Boolean);
 }
 
+
+// Buscar por ID numerico sin descargar todas las columnas del historial.
+// Con muchas coincidencias dispersas es mas barato una sola lectura completa.
+function leerObjetosPorIdNumericoQTAS_(sheet, idHeader, id) {
+  const headers = getHeaders_(sheet);
+  const col = headers.indexOf(idHeader) + 1;
+  const lastRow = sheet ? sheet.getLastRow() : 0;
+  if (!col || lastRow < 2) return [];
+  const matches = value => numero_(value) === numero_(id);
+  const ids = sheet.getRange(2, col, lastRow - 1, 1).getValues();
+  const groups = [];
+  ids.forEach((row, index) => {
+    if (!matches(row[0])) return;
+    const rowNumber = index + 2;
+    const previous = groups[groups.length - 1];
+    if (previous && previous.start + previous.length === rowNumber) previous.length++;
+    else groups.push({ start: rowNumber, length: 1 });
+  });
+  if (groups.length > 4) {
+    return leerObjetosConMeta_(sheet).filter(row => matches(row[idHeader]));
+  }
+  const result = [];
+  groups.forEach(group => {
+    const values = sheet.getRange(group.start, 1, group.length, headers.length).getValues();
+    values.forEach((row, index) => {
+      if (!matches(row[col - 1])) throw new Error('El registro cambio durante la consulta. Intenta de nuevo.');
+      const obj = { __rowNumber: group.start + index };
+      headers.forEach((header, headerIndex) => { obj[header] = row[headerIndex]; });
+      result.push(obj);
+    });
+  });
+  return result;
+}
+
 function filaDesdeHeaders_(headers, obj) {
   return headers.map(header => {
     if (!obj || obj[header] === undefined || obj[header] === null) return '';
