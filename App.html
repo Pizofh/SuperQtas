@@ -2923,6 +2923,7 @@
         if (monto <= 0) return;
 
         pagos.push({
+          pagoId: card.dataset.pagoId || '',
           medio: card.querySelector('.medio').value,
           monto: monto,
           comentarioPago: card.querySelector('.comentarioPago').value
@@ -2975,8 +2976,9 @@
             if (guardarButton) guardarButton.disabled = false;
             mostrarVistaApp('historial');
             document.getElementById('estadoHistorial').innerText = 'Venta V' + resp.ventaId + ' actualizada.';
-            cargarPaneles();
-            solicitarProcesamientoPostVenta_();
+            registrarRendimientoOperacion_('editarVentaQTAS', resp.performance);
+            if (!resp.selective) cargarPaneles();
+            if (resp.postProceso && resp.postProceso.queued) solicitarProcesamientoPostVenta_();
             return;
           }
           sincronizarClienteCatalogoLocal_(resp.clienteId, resp.nombre);
@@ -3245,6 +3247,7 @@
           (data.pagos || []).forEach(pago => {
             agregarPago();
             const card = document.querySelector('#pagos .pago-linea:last-child');
+            card.dataset.pagoId = pago.pagoId;
             card.querySelector('.medio').value = pago.medio;
             card.querySelector('.monto').value = pago.monto;
             card.querySelector('.comentarioPago').value = pago.comentarioPago || '';
@@ -4053,8 +4056,13 @@
             document.getElementById('cancelarEdicionCompraBtn').classList.add('hidden');
             document.getElementById('estadoCompra').innerText = 'Compra C' + resp.compraId + ' actualizada.';
             if (guardarButton) guardarButton.disabled = false;
-            cargarCatalogoCompras(false);
-            solicitarProcesamientoPostCompra_();
+            registrarRendimientoOperacion_('editarCompraQTAS', resp.performance);
+            if (resp.selective && resp.compraReciente) {
+              catalogoCompras.comprasRecientes = (catalogoCompras.comprasRecientes || []).map(row =>
+                String(row.compraId) === String(resp.compraId) ? resp.compraReciente : row);
+              renderComprasRecientes();
+            } else cargarCatalogoCompras(false);
+            if (resp.postProceso && resp.postProceso.queued) solicitarProcesamientoPostCompra_();
             return;
           }
           document.getElementById('estadoCompra').innerText =
