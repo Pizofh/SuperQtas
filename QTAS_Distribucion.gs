@@ -21,9 +21,9 @@ function sincronizarDistribucionVentaQTAS_(ventaId) {
   const pagos = pagosOriginales.map(row => completarSnapshotDistribucionPagoFilaQTAS_(row, reglasCache));
   const distribucion = planDistribucionVentaQTAS_(distribucionSheet, distribucionHeaders, venta, pagos);
   const planes = [];
-  if (venta.__needsSave) planes.push(planificarSincronizacionPorIdQTAS_(ventasSheet, ventaHeaders,
+  if (venta.__needsSave) planes.push(planificarSincronizacionReversibleQTAS_(ventasSheet, ventaHeaders,
     [ventaOriginal], [venta], 'Venta_ID'));
-  if (pagos.some(row => row.__needsSave)) planes.push(planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders,
+  if (pagos.some(row => row.__needsSave)) planes.push(planificarSincronizacionReversibleQTAS_(pagosSheet, pagoHeaders,
     pagosOriginales, pagos, 'Pago_ID'));
   planes.push(distribucion.plan);
   ejecutarPlanesReversiblesQTAS_(planes);
@@ -43,7 +43,7 @@ function planDistribucionVentaQTAS_(distribucionSheet, distribucionHeaders, vent
       Monto_Base: 0, Steve_Valor: 0, Majo_Valor: 0, Mush_Valor: 0,
       Estado_Registro: QTAS.status.registro.anulado
     }));
-  return { filas: filasObjetivo.length, plan: planificarSincronizacionPorIdQTAS_(distribucionSheet, distribucionHeaders,
+  return { filas: filasObjetivo.length, plan: planificarSincronizacionReversibleQTAS_(distribucionSheet, distribucionHeaders,
     existentes, filasObjetivo.concat(anuladas), 'Distribucion_ID') };
 }
 
