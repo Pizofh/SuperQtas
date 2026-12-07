@@ -289,7 +289,10 @@ function editarVentaCompletaQTAS_(payload) {
     const total = redondear_(sumar_(preparadas.map(row => row.subtotalNeto)));
     if (pagados.totalPagado > total + 0.009) throw new Error('Los pagos exceden el nuevo total.');
     const producciones = leerObjetos_(ss.getSheetByName(QTAS.sheets.producciones))
-      .filter(row => texto_(row.Comentario_Produccion).split(' | ')[0].replace(/^Produccion automatica por venta V/, '').split(',').map(texto_).includes(String(ventaId)));
+      .filter(row => {
+        const match = /^Produccion automatica por venta V([0-9, ]+)(?: \||$)/.exec(texto_(row.Comentario_Produccion));
+        return match && match[1].split(',').map(texto_).includes(String(ventaId));
+      });
     const stockHaCambiado = anteriores.length !== nuevos.length || anteriores.some((row, index) =>
       texto_(row.Producto_Estandar) !== texto_(nuevos[index].Producto_Estandar) ||
       texto_(row.Unidad) !== texto_(nuevos[index].Unidad) ||
@@ -459,10 +462,11 @@ function intentarEdicionVentaAdministrativaQTAS_(payload, performance) {
     const id = numero_(payload.ventaId);
     const ventasSheet = ss.getSheetByName(QTAS.sheets.ventas);
     const pagosSheet = ss.getSheetByName(QTAS.sheets.pagos);
-    if (!listarVentasRecientesDirectasQTAS_(ss).some(row => row.ventaId === id)) {
+    const ventasRows = leerObjetosConMeta_(ventasSheet);
+    if (!listarVentasRecientesDirectasQTAS_(ss, ventasRows).some(row => row.ventaId === id)) {
       throw new Error('La venta ya no esta entre las recientes.');
     }
-    const original = leerObjetosConMeta_(ventasSheet).find(row =>
+    const original = ventasRows.find(row =>
       numero_(row.Venta_ID) === id && !esRegistroAnulado_(row.Estado_Registro));
     const detalle = leerObjetosConMeta_(ss.getSheetByName(QTAS.sheets.detalle)).filter(row =>
       numero_(row.Venta_ID) === id && !esRegistroAnulado_(row.Estado_Registro))
@@ -505,7 +509,7 @@ function intentarEdicionVentaAdministrativaQTAS_(payload, performance) {
     return { ok: true, ventaId: id, clienteId: texto_(original.Cliente_ID), nombre: texto_(original.Nombre),
       totalVenta: numero_(original.Total_Venta), totalPagado: numero_(original.Total_Pagado),
       saldo: numero_(original.Saldo), selective: true, sinCambios: plan.length === 0,
-      postProceso: { queued: false }, cambiosCeldas: plan.length };
+      postProceso: { queued: false }, cambiosCeldas: plan.length, mediosCambiados: mediosCambiados };
   }, performance);
 }
 
