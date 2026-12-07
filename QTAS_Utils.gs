@@ -36,7 +36,7 @@ function getHeaders_(sheet) {
   const lastColumn = sheet.getLastColumn();
   if (lastColumn < 1) return [];
 
-  const cacheKey = `${sheet.getSheetId()}:${lastColumn}`;
+  const cacheKey = `${sheet.getParent().getId()}:${sheet.getSheetId()}:${lastColumn}`;
   const cached = obtenerCacheEjecucionQTAS_('headers')[cacheKey];
   if (cached) return cached.slice();
 
@@ -217,6 +217,7 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
   const ids = new Set();
   const cambios = [];
   const inserts = [];
+  const newIds = [];
   (nuevas || []).forEach(row => {
     const id = texto_(row[idHeader]);
     if (!id || ids.has(id)) throw new Error('Identificador nuevo faltante o duplicado: ' + idHeader);
@@ -224,6 +225,7 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
     const anterior = existentes.get(id);
     if (!anterior) {
       inserts.push(filaDesdeHeaders_(headers, row));
+      newIds.push(id);
       return;
     }
     const before = filaDesdeHeaders_(headers, anterior);
@@ -239,6 +241,10 @@ function planificarSincronizacionPorIdQTAS_(sheet, headers, anteriores, nuevas, 
     });
     cambios.push({ row: anterior.__rowNumber, before, after, indices });
   });
+  if (newIds.length && sheet.getLastRow() > 1) {
+    const occupied = new Set(sheet.getRange(2, headers.indexOf(idHeader) + 1, sheet.getLastRow() - 1, 1).getValues().map(row => texto_(row[0])));
+    if (newIds.some(id => occupied.has(id))) throw new Error('El identificador nuevo ya existe fuera del conjunto a sincronizar.');
+  }
   const retiradas = (anteriores || []).filter(row => !ids.has(texto_(row[idHeader])));
   const eliminar = planificarEliminacionFilasQTAS_(sheet, headers, retiradas);
   retiradas.forEach(row => {
@@ -254,8 +260,9 @@ function ejecutarSincronizacionPorIdQTAS_(plan) {
   // Revalidar antes de escribir, incluso si el plan se preparo junto con otros.
   plan.cambios.forEach(change => {
     const range = plan.sheet.getRange(change.row, 1, 1, plan.headers.length);
+    const formulas = range.getFormulas()[0];
     if (JSON.stringify(range.getValues()[0]) !== JSON.stringify(change.before) ||
-        change.indices.some(i => range.getFormulas()[0][i])) throw new Error('La fila cambio antes de escribir.');
+        change.indices.some(i => formulas[i])) throw new Error('La fila cambio antes de escribir.');
   });
   plan.eliminar.groups.forEach(group => {
     const range = plan.sheet.getRange(group.startRow, 1, group.values.length, plan.headers.length);
@@ -324,7 +331,7 @@ function obtenerCacheEjecucionQTAS_(bucket) {
 function limpiarCacheHeadersHojaQTAS_(sheet) {
   if (!sheet) return;
 
-  const prefix = `${sheet.getSheetId()}:`;
+  const prefix = `${sheet.getParent().getId()}:${sheet.getSheetId()}:`;
   const headersCache = obtenerCacheEjecucionQTAS_('headers');
   Object.keys(headersCache).forEach(key => {
     if (key.indexOf(prefix) === 0) {
