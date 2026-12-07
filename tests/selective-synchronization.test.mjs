@@ -131,3 +131,23 @@ test('recalculo de costos identicos conserva el timestamp y no escribe', () => {
   assert.equal(sheet.writes.length,0);
   assert.equal(sheet.data[1][2],old);
 });
+
+
+test('IDs numericos no se duplican cuando se reordena el historial', () => {
+  const sheet = mockSheet([['ID','Monto'],[12,10],[3,20],[8,30]]);
+  ctx.limpiarCachesEjecucionQTAS_();
+  assert.equal(ctx.siguienteIdNumerico_(sheet,'ID'),13);
+});
+
+test('IDs con prefijo usan el maximo del prefijo solicitado, no la ultima fila', () => {
+  const sheet = mockSheet([['ID','Monto'],['INV-000019',10],['OTHER-999999',20],['INV-000003',30]]);
+  ctx.limpiarCachesEjecucionQTAS_();
+  assert.equal(ctx.siguienteIdConPrefijo_(sheet,'ID','INV-',6),'INV-000020');
+});
+
+test('generacion de IDs rechaza encabezados ausentes', () => {
+  const sheet = mockSheet([['Monto'],[100]]);
+  ctx.limpiarCachesEjecucionQTAS_();
+  assert.throws(()=>ctx.siguienteIdNumerico_(sheet,'ID'),/Falta columna/);
+  assert.throws(()=>ctx.siguienteIdConPrefijo_(sheet,'ID','INV-',6),/Falta columna/);
+});
