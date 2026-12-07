@@ -108,9 +108,9 @@ function registrarCompraQTAS(payload) {
       Estado_Registro: QTAS.status.registro.activo
     };
     const planes = medirBloqueRendimientoQTAS_(performance, 'planRegistroCompra', () => [
-      planificarSincronizacionPorIdQTAS_(comprasSheet, comprasHeaders, [], [compraObj], 'Compra_ID'),
-      planificarSincronizacionPorIdQTAS_(detalleSheet, detalleHeaders, [], lineasPreparadas, 'Compra_Detalle_ID'),
-      planificarSincronizacionPorIdQTAS_(origenRef.sheet, origenRef.headers, [], origenesFondosCompra.rows, 'Compra_Origen_ID')
+      planificarSincronizacionReversibleQTAS_(comprasSheet, comprasHeaders, [], [compraObj], 'Compra_ID'),
+      planificarSincronizacionReversibleQTAS_(detalleSheet, detalleHeaders, [], lineasPreparadas, 'Compra_Detalle_ID'),
+      planificarSincronizacionReversibleQTAS_(origenRef.sheet, origenRef.headers, [], origenesFondosCompra.rows, 'Compra_Origen_ID')
     ]);
     medirBloqueRendimientoQTAS_(performance, 'escribirRegistroCompra', () => ejecutarPlanesReversiblesQTAS_(planes));
     const pendienteCuadre = guardarPendienteCuadreCompraQTAS_(ss, compraId, payload.pendienteCuadre, true, ahora);
