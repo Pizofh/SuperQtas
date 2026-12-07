@@ -423,8 +423,7 @@ function registrarPagoPendienteQTAS(payload) {
         Total_Pagado: ventaActualizada.Total_Pagado, Saldo: ventaActualizada.Saldo, Estado_Pago: ventaActualizada.Estado_Pago
       })], 'Venta_ID');
       const planPago = planificarSincronizacionPorIdQTAS_(pagosSheet, pagoHeaders, [], [pagoObj], 'Pago_ID');
-      medirBloqueRendimientoQTAS_(performance, 'escribirPago', () => ejecutarSincronizacionPorIdQTAS_(planPago));
-      medirBloqueRendimientoQTAS_(performance, 'actualizarVenta', () => ejecutarSincronizacionPorIdQTAS_(planVenta));
+      medirBloqueRendimientoQTAS_(performance, 'escribirPagoYSaldo', () => ejecutarPlanesReversiblesQTAS_([planPago, planVenta]));
       medirBloqueRendimientoQTAS_(performance, 'sincronizarDistribucion', () => {
         sincronizarDistribucionVentaQTAS_(ventaId);
       });
