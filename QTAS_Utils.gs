@@ -341,6 +341,7 @@ function obtenerHojasPorNombreQTAS_(ss, sheetNames) {
 
 function esHojaOpcionalQTAS_(sheetName) {
   const optionalSheets = [
+    QTAS.sheets.comprasCuadre,
     QTAS.sheets.ventasEnvio,
     QTAS.sheets.costoProductoCalculado,
     QTAS.sheets.ventaDetalleCostosCalculado,
